@@ -367,11 +367,17 @@ function createRow(host, origin) {
       button.title = "未绑定 KV，无法在线修改";
     }
   }
-  if (state.cloudflare.configured && !isHostBound(host)) {
-    const bindButton = miniButton("绑定", "bind");
-    bindButton.classList.add("mini-bind");
-    bindButton.title = `把 ${host} 绑定为 ${state.cloudflare.workerName} Worker 的自定义域名`;
-    actions.append(bindButton);
+  if (state.cloudflare.configured) {
+    if (isHostBound(host)) {
+      const unbindButton = miniButton("解绑", "unbind");
+      unbindButton.title = `解绑 ${host} 的自定义域名（不影响路由配置）`;
+      actions.append(unbindButton);
+    } else {
+      const bindButton = miniButton("绑定", "bind");
+      bindButton.classList.add("mini-bind");
+      bindButton.title = `把 ${host} 绑定为 ${state.cloudflare.workerName} Worker 的自定义域名`;
+      actions.append(bindButton);
+    }
   }
   actions.append(testButton, editButton, deleteButton);
 
@@ -449,6 +455,15 @@ function handleRowAction(event) {
   else if (action === "edit") openEditDialog(host);
   else if (action === "delete") deleteRoute(host);
   else if (action === "bind") bindRouteHost(host, false);
+  else if (action === "unbind") {
+    if (
+      window.confirm(
+        `确定解绑 ${host} 的自定义域名吗？\n解绑后该域名不再路由到 ${state.cloudflare.workerName} Worker，但路由配置仍保留。`,
+      )
+    ) {
+      unbindRouteHost(host);
+    }
+  }
 }
 
 async function bindRouteHost(host, force = false) {
@@ -493,6 +508,35 @@ async function bindRouteHost(host, force = false) {
     }
 
     showToast(`绑定 ${host} 失败：${error.message}`, true);
+    return { ok: false, error };
+  }
+}
+
+async function unbindRouteHost(host, { silent = false } = {}) {
+  try {
+    const result = await api("/api/admin/bind", {
+      method: "DELETE",
+      body: JSON.stringify({ host }),
+    });
+    if (result && Array.isArray(result.boundHosts)) {
+      state.cloudflare.boundHosts = [...result.boundHosts];
+    } else {
+      state.cloudflare.boundHosts = state.cloudflare.boundHosts.filter(
+        (item) => item !== host,
+      );
+    }
+    renderList();
+    if (!silent) {
+      showToast(
+        result && result.alreadyUnbound
+          ? `域名 ${host} 未绑定到 Worker`
+          : `已解绑自定义域名：${host}`,
+      );
+    }
+    return { ok: true, removed: Boolean(result && result.removed) };
+  } catch (error) {
+    if (error.redirecting) return { ok: false, redirecting: true };
+    showToast(`解绑 ${host} 失败：${error.message}`, true);
     return { ok: false, error };
   }
 }
@@ -622,7 +666,15 @@ async function submitForm(event) {
     const hostChanged = editingHost === null || editingHost !== host;
     if (state.cloudflare.configured && hostChanged) {
       showToast("路由已保存，正在绑定自定义域名…");
-      await bindRouteHost(host, false);
+      const bindResult = await bindRouteHost(host, false);
+      if (
+        editingHost !== null &&
+        editingHost !== host &&
+        bindResult &&
+        bindResult.ok
+      ) {
+        await unbindRouteHost(editingHost, { silent: true });
+      }
     } else {
       showToast(editingHost === null ? "路由已添加" : "路由已更新");
     }
@@ -638,7 +690,11 @@ async function submitForm(event) {
 
 async function deleteRoute(host) {
   if (!state.kvBound) return;
-  if (!window.confirm(`确定删除 ${host} 的路由？\n删除后访问该域名将返回 404。`)) return;
+  const willUnbind = state.cloudflare.configured && isHostBound(host);
+  const message = willUnbind
+    ? `确定删除 ${host} 的路由？\n删除后访问该域名将返回 404，并自动解绑该域名的 Worker 自定义域名。`
+    : `确定删除 ${host} 的路由？\n删除后访问该域名将返回 404。`;
+  if (!window.confirm(message)) return;
 
   const nextRoutes = { ...state.routes };
   delete nextRoutes[host];
@@ -650,7 +706,18 @@ async function deleteRoute(host) {
     });
     applyState(data);
     render();
-    showToast(`已删除路由：${host}`);
+    if (willUnbind) {
+      const result = await unbindRouteHost(host, { silent: true });
+      if (result && result.ok) {
+        showToast(
+          result.removed
+            ? `已删除路由并解绑域名：${host}`
+            : `已删除路由：${host}`,
+        );
+      }
+    } else {
+      showToast(`已删除路由：${host}`);
+    }
   } catch (error) {
     if (error.redirecting) return;
     showToast(error.message, true);
@@ -667,11 +734,25 @@ async function resetDefaults() {
     return;
   }
 
+  const previousHosts = Object.keys(state.routes);
   try {
     const data = await api("/api/admin/routes", { method: "DELETE" });
     applyState(data);
     render();
-    showToast("已恢复为环境变量 ROUTES 中的默认配置");
+    let unboundCount = 0;
+    if (state.cloudflare.configured) {
+      for (const host of previousHosts) {
+        if (Object.prototype.hasOwnProperty.call(state.routes, host)) continue;
+        if (!isHostBound(host)) continue;
+        const result = await unbindRouteHost(host, { silent: true });
+        if (result && result.ok && result.removed) unboundCount += 1;
+      }
+    }
+    showToast(
+      unboundCount > 0
+        ? `已恢复默认配置，并解绑 ${unboundCount} 个域名`
+        : "已恢复为环境变量 ROUTES 中的默认配置",
+    );
   } catch (error) {
     if (error.redirecting) return;
     showToast(error.message, true);

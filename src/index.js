@@ -3,6 +3,7 @@ import {
   bindHost,
   cloudflareConfigured,
   listBoundHosts,
+  unbindHost,
   workerNameFor,
 } from "./cloudflare.js";
 import {
@@ -380,8 +381,10 @@ async function handleRoutesApi(request, env, url, user) {
 }
 
 async function handleBindApi(request, env, url) {
-  if (request.method !== "POST") {
-    return json({ error: "仅支持 POST 请求。" }, 405, { allow: "POST" });
+  if (request.method !== "POST" && request.method !== "DELETE") {
+    return json({ error: "仅支持 POST 和 DELETE 请求。" }, 405, {
+      allow: "POST, DELETE",
+    });
   }
 
   const originError = sameOriginCheck(request, url, env);
@@ -390,7 +393,7 @@ async function handleBindApi(request, env, url) {
   if (!cloudflareConfigured(env)) {
     return json(
       {
-        error: "未配置 CF_API_TOKEN 与 CF_ACCOUNT_ID，无法自动绑定域名。",
+        error: "未配置 CF_API_TOKEN 与 CF_ACCOUNT_ID，无法自动绑定/解绑域名。",
         code: "CF_NOT_CONFIGURED",
       },
       503,
@@ -410,6 +413,29 @@ async function handleBindApi(request, env, url) {
   if (!host) return json({ error: "缺少有效的 host 参数。" }, 400);
 
   const config = await getRouteConfig(env);
+
+  if (request.method === "DELETE") {
+    if (host === adminHostFor(env)) {
+      return json({ error: "不能解绑管理后台域名。" }, 400);
+    }
+    if (config.routes[host]) {
+      return json({ error: "该域名仍在路由表中，请先删除对应路由。" }, 409);
+    }
+    try {
+      const result = await unbindHost(env, host);
+      if (result.conflict) {
+        return json({ error: result.message, ...result }, 409);
+      }
+      return json(result);
+    } catch (error) {
+      if (error instanceof CloudflareError) {
+        return json({ error: error.message, code: error.code }, error.status);
+      }
+      console.error("解绑自定义域名失败:", errorMessage(error));
+      return json({ error: "解绑自定义域名失败，请稍后重试。" }, 500);
+    }
+  }
+
   if (!config.routes[host]) {
     return json({ error: "未找到该域名的路由，请先保存路由。" }, 404);
   }

@@ -159,13 +159,84 @@ async function listWorkerDomains(env) {
   return Array.isArray(domains) ? domains : [];
 }
 
+function boundHostsFrom(domains, workerName) {
+  return (Array.isArray(domains) ? domains : [])
+    .filter((domain) => domain && domain.service === workerName && domain.hostname)
+    .map((domain) => domain.hostname);
+}
+
 /** Hostnames currently attached to this Worker as custom domains. */
 export async function listBoundHosts(env) {
   const workerName = workerNameFor(env);
   const domains = await listWorkerDomains(env);
-  return domains
-    .filter((domain) => domain && domain.service === workerName && domain.hostname)
-    .map((domain) => domain.hostname);
+  return boundHostsFrom(domains, workerName);
+}
+
+/**
+ * Detach `host` from this Worker.
+ *
+ * Returns `{ ok: true, hostname, removed, alreadyUnbound, boundHosts }` or
+ * `{ ok: false, conflict: true, ... }` when the domain belongs to another
+ * Worker and is left untouched.
+ */
+export async function unbindHost(env, host) {
+  const accountId = String(env.CF_ACCOUNT_ID || "");
+  const workerName = workerNameFor(env);
+  const domains = await listWorkerDomains(env);
+  const existing = domains.find((domain) => domain && domain.hostname === host);
+
+  if (!existing) {
+    return {
+      ok: true,
+      hostname: host,
+      removed: false,
+      alreadyUnbound: true,
+      boundHosts: boundHostsFrom(domains, workerName),
+    };
+  }
+
+  if (existing.service !== workerName) {
+    return {
+      ok: false,
+      conflict: true,
+      reason: "origin",
+      hostname: host,
+      existingService: existing.service,
+      message: `该域名绑定在 Worker "${existing.service}" 上，不会自动解绑。`,
+    };
+  }
+
+  if (!existing.id) {
+    throw new CloudflareError(
+      `无法获取 ${host} 的自定义域名 ID，请在 Cloudflare 控制台手动解绑。`,
+      502,
+      "CF_API_ERROR",
+    );
+  }
+
+  await cfFetch(
+    env,
+    `/accounts/${accountId}/workers/domains/${encodeURIComponent(existing.id)}`,
+    { method: "DELETE" },
+  );
+
+  let nextBound = boundHostsFrom(
+    domains.filter((domain) => domain !== existing),
+    workerName,
+  );
+  try {
+    nextBound = await listBoundHosts(env);
+  } catch {
+    // The detach itself succeeded; fall back to the previous snapshot.
+  }
+
+  return {
+    ok: true,
+    hostname: host,
+    removed: true,
+    alreadyUnbound: false,
+    boundHosts: nextBound,
+  };
 }
 
 /**
@@ -181,10 +252,7 @@ export async function bindHost(env, host, { force = false } = {}) {
 
   const domains = await listWorkerDomains(env);
   const existing = domains.find((domain) => domain && domain.hostname === host);
-  const boundHosts = () =>
-    domains
-      .filter((domain) => domain && domain.service === workerName && domain.hostname)
-      .map((domain) => domain.hostname);
+  const boundHosts = () => boundHostsFrom(domains, workerName);
 
   if (existing && existing.service === workerName) {
     return {

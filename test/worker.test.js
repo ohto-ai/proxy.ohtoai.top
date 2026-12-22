@@ -1108,6 +1108,145 @@ test("admin bind endpoint attaches domains and handles DNS conflicts", async (t)
   assert.equal(unauthorized.status, 401);
 });
 
+test("admin unbind endpoint detaches domains with safety guards", async (t) => {
+  const { env } = createEnv({ CF_API_TOKEN: "cf-token", CF_ACCOUNT_ID: "acct-1" });
+  const { sessionCookie } = await login(env);
+
+  let domains = [
+    {
+      id: "dom-1",
+      hostname: "cos.ohtoai.top",
+      service: "proxy",
+      zone_id: "zone-1",
+      zone_name: "ohtoai.top",
+      environment: "production",
+    },
+    {
+      id: "dom-2",
+      hostname: "other.ohtoai.top",
+      service: "xi-mail",
+      zone_id: "zone-1",
+      zone_name: "ohtoai.top",
+      environment: "production",
+    },
+  ];
+  const deleteCalls = [];
+
+  mockGlobalFetch(t, async (url, init = {}) => {
+    const parsed = new URL(url);
+    const method = init.method || "GET";
+    if (parsed.pathname === "/client/v4/accounts/acct-1/workers/domains" && method === "GET") {
+      return Response.json({ success: true, result: domains });
+    }
+    if (
+      parsed.pathname === "/client/v4/accounts/acct-1/workers/domains/dom-1" &&
+      method === "DELETE"
+    ) {
+      deleteCalls.push(parsed.pathname);
+      domains = domains.filter((domain) => domain.id !== "dom-1");
+      return Response.json({ success: true, result: null });
+    }
+    return Response.json(
+      { success: false, errors: [{ message: `unexpected ${method} ${parsed.pathname}` }] },
+      { status: 404 },
+    );
+  });
+
+  // Cannot unbind the admin domain or a host that is still in the route table.
+  const adminHost = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/bind", {
+        method: "DELETE",
+        body: JSON.stringify({ host: "proxy.ohtoai.top" }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(adminHost.status, 400);
+
+  const stillRouted = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/bind", {
+        method: "DELETE",
+        body: JSON.stringify({ host: "cos.ohtoai.top" }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(stillRouted.status, 409);
+  assert.match((await stillRouted.json()).error, /仍在路由表/);
+  assert.equal(deleteCalls.length, 0);
+
+  // Remove the route first, then detach the custom domain.
+  const put = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/routes", {
+        method: "PUT",
+        body: JSON.stringify({
+          routes: { "con.xcon.ohtoai.top": "http://xcon.top:8797" },
+        }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(put.status, 200);
+
+  const unbind = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/bind", {
+        method: "DELETE",
+        body: JSON.stringify({ host: "cos.ohtoai.top" }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(unbind.status, 200);
+  const payload = await unbind.json();
+  assert.equal(payload.ok, true);
+  assert.equal(payload.removed, true);
+  assert.equal(payload.alreadyUnbound, false);
+  assert.deepEqual(payload.boundHosts, []);
+  assert.deepEqual(deleteCalls, ["/client/v4/accounts/acct-1/workers/domains/dom-1"]);
+
+  // Repeating the unbind is a no-op.
+  const again = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/bind", {
+        method: "DELETE",
+        body: JSON.stringify({ host: "cos.ohtoai.top" }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(again.status, 200);
+  const againPayload = await again.json();
+  assert.equal(againPayload.alreadyUnbound, true);
+  assert.equal(againPayload.removed, false);
+  assert.equal(deleteCalls.length, 1);
+
+  // A domain owned by another Worker is never detached.
+  const otherWorker = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/bind", {
+        method: "DELETE",
+        body: JSON.stringify({ host: "other.ohtoai.top" }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(otherWorker.status, 409);
+  const conflict = await otherWorker.json();
+  assert.equal(conflict.conflict, true);
+  assert.equal(conflict.existingService, "xi-mail");
+  assert.equal(deleteCalls.length, 1);
+});
+
 test("admin routes state surfaces Cloudflare API permission errors without failing", async (t) => {
   const { env } = createEnv({ CF_API_TOKEN: "bad-token", CF_ACCOUNT_ID: "acct-1" });
   const { sessionCookie } = await login(env);

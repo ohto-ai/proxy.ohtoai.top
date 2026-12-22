@@ -8,7 +8,7 @@
 - `proxy.ohtoai.top` 管理后台：SSO 登录保护、路由搜索、新增 / 编辑 / 删除、源站连通性测试、恢复到环境变量默认配置
 - 兼容旧版 `ROUTES` 环境变量：KV 没有保存过配置时回退到 `ROUTES`；后台「恢复默认」会删除 KV 覆盖
 - 路由表在每个 Worker isolate 内存中缓存 60 秒，代理请求不再逐次读取 KV（KV 读消耗降低 99% 以上）；后台保存 / 重置会立即刷新当前 isolate 缓存
-- 可选自动绑定自定义域名：配置 `CF_API_TOKEN` 后，在后台新增 / 修改域名会自动调用 Cloudflare API 把域名绑定到 `proxy` Worker；遇到已有 DNS 记录或其他 Worker 的域名时会弹窗确认是否覆盖
+- 可选自动绑定自定义域名：配置 `CF_API_TOKEN` 后，在后台新增 / 修改域名会自动调用 Cloudflare API 把域名绑定到 `proxy` Worker；删除路由、重命名域名或恢复默认时自动解绑旧域名；遇到已有 DNS 记录或其他 Worker 的域名时会弹窗确认是否覆盖
 - 后端零第三方运行时依赖，前端零构建步骤；`node --test` 覆盖代理、SSO、管理 API 与 favicon 逻辑
 - `workers_dev` 与预览地址关闭，只通过自定义域名访问
 
@@ -186,7 +186,7 @@ npm run dev
 - **配置概况**：顶部显示路由数量、配置来源（`KV 存储` / `环境变量 ROUTES` / `空`）和最近保存时间。
 - **路由列表**：按域名排序，展示访问域名（可点击新窗口打开）与源站地址；支持搜索过滤域名或源站。
 - **新增 / 编辑**：填写访问域名与源站地址后立即写入 KV；编辑时可以同时改域名（重命名）或源站。域名不能是管理后台域名，也不能重复。
-- **自定义域名绑定状态**：配置 `CF_API_TOKEN` 后，每条路由会显示 `已绑定` / `未绑定` 徽标；未绑定的域名可以点「绑定」。新增或改域名的路由保存后会自动尝试绑定：没有 DNS 记录时直接绑定；已有 DNS 记录或已绑定到其他 Worker 时会弹出确认，确认后覆盖并绑定。未配置 Token 时页面顶部会提示需手动绑定。
+- **自定义域名绑定状态**：配置 `CF_API_TOKEN` 后，每条路由会显示 `已绑定` / `未绑定` 徽标；未绑定的域名可以点「绑定」，已绑定的可以点「解绑」。新增或改域名的路由保存后会自动尝试绑定：没有 DNS 记录时直接绑定；已有 DNS 记录或已绑定到其他 Worker 时会弹出确认，确认后覆盖并绑定。删除路由、重命名域名、恢复默认配置时会自动解绑不再使用的域名。未配置 Token 时页面顶部会提示需手动绑定。
 - **测试**：对已保存的路由发起一次服务端 `GET` 探测（8 秒超时，仅能测试路由表中已存在的域名），显示 `HTTP 状态码 + 耗时`。
 - **复制**：一键复制源站地址。
 - **删除**：确认后从 KV 路由表移除；访问该域名将返回 404。
@@ -203,6 +203,7 @@ npm run dev
 | `DELETE` | `/api/admin/routes` | 删除 KV 覆盖，回退到 `ROUTES` 环境变量 |
 | `POST` | `/api/admin/test` | 请求体 `{ "host": "..." }`，探测该域名路由的源站根路径，返回 `{ ok, status, ms }` |
 | `POST` | `/api/admin/bind` | 请求体 `{ "host": "...", "force": false }`，把路由表中的域名绑定为 `proxy` Worker 自定义域名（需要 `CF_API_TOKEN`）；已有 DNS 记录 / 其他 Worker 域名时返回 `409` 与冲突详情，带 `force: true` 才覆盖 |
+| `DELETE` | `/api/admin/bind` | 请求体 `{ "host": "..." }`，解绑该域名的 Worker 自定义域名；域名仍在路由表中返回 `409`，管理后台域名返回 `400`，绑定在其他 Worker 上的域名返回 `409` 且不会被修改 |
 
 管理 API 未登录返回 `401 { code: "AUTH_REQUIRED", loginUrl }`，SSO 未配置返回 `503`，跨站写请求返回 `403`。
 
@@ -235,7 +236,9 @@ npm run dev
    - 如果域名已存在 DNS 记录（例如原有的 GitHub Pages CNAME）或绑定在别的 Worker 上，后台会列出冲突记录并弹窗确认，确认后调用 Cloudflare 的覆盖选项绑定。
    - 绑定在别的 Worker 上的域名、已有 DNS 记录不会被静默修改，必须手动确认。
    - 绑定新域名时会带上该 Worker 当前已绑定的全部域名一起提交（`domains/records` 是全量替换接口），不会影响已有域名。
-   - 删除路由或重命名域名不会自动解绑旧域名（旧域名继续指向 Worker，但会返回 404）；如需清理可在 Cloudflare 控制台删除对应自定义域名。
+   - 删除路由、重命名域名（修改访问域名）或「恢复默认」移除路由时，会自动调用 Cloudflare Detach Worker Domain API 解绑对应域名；也可以在路由列表里点「解绑」单独解绑。
+   - 解绑只处理绑定在当前 `proxy` Worker 上的域名；绑定在其他 Worker 上的域名会返回冲突提示，不会被修改；管理后台域名不可解绑。
+   - 删除路由时会先保存路由表再解绑域名（解绑接口要求域名已不在路由表中）。解绑后该域名不再路由到本 Worker；如果域名原本覆盖过旧 DNS 记录，Cloudflare 侧的 DNS 记录以控制台实际显示为准，必要时可手动清理。
 
 Zone 通过 Cloudflare API 按域名后缀自动查找（`woplay.ohtoai.top` → `ohtoai.top`），支持多个 Zone，但 Token 需要具备对应 Zone 的读取权限。`GET /api/admin/routes` 即使 Cloudflare API 权限不足也会正常返回路由配置，并在 `cloudflare.error` 中附带错误信息。
 
@@ -370,6 +373,7 @@ npx wrangler secret put CF_API_TOKEN          # 可选：自动绑定自定义�
 | 后台提示「自动绑定自定义域名未启用」 | 设置 Secret `CF_API_TOKEN`：`npx wrangler secret put CF_API_TOKEN`；`CF_ACCOUNT_ID` 与 `WORKER_NAME` 已在 `wrangler.jsonc` 中配置 |
 | 绑定时报 `CF_AUTH_ERROR` / 权限不足 | API Token 缺少权限或 Zone 范围不对：参考「自动绑定自定义域名」表格补齐 `Workers Scripts:Edit`、`Workers Routes:Edit`、`DNS:Edit`、`Zone:Read`，并包含对应 Zone |
 | 绑定弹窗提示已有 DNS 记录或已绑定其他 Worker | 域名已有 DNS 记录（如 GitHub Pages CNAME）或属于其他 Worker；确认覆盖后会自动替换并绑定，取消则保持原状 |
+| 删除路由后域名绑定还在 | 确认已配置 `CF_API_TOKEN`；配置后删除路由 / 重命名 / 恢复默认会自动解绑，列表里也可以点「解绑」。未配置时需到 Cloudflare 控制台删除自定义域名 |
 | 新域名返回 `404 未配置的域名: xxx` | Worker 收到了请求但路由表里没有这个域名：在管理后台添加并保存 |
 | 修改路由后部分边缘节点短时间仍旧值 | Cloudflare KV 是最终一致的，通常很快同步 |
 | 访问代理域名 `/favicon.ico` 拿到的是通用箭头图标 | 源站没有可用图标（404 / HTML / XML / 超时），已回退到内置图标；如源站有图标请检查其 `/favicon.ico` 是否返回图片类型 |
@@ -399,6 +403,7 @@ npm test
 - 管理 API 鉴权、同源校验、路由增删改查、KV 持久化与回退、空路由保存、连通性测试
 - 路由配置的 60 秒 isolate 缓存（重复代理请求不重复读 KV，保存 / 重置后立即刷新）
 - Cloudflare 自动绑定：新增域名、已存在 DNS 记录时的 409 冲突与 `force` 覆盖、已绑定跳过、Zone 未找到、权限错误降级展示
+- Cloudflare 自动解绑：删除路由后 Detach、重复解绑幂等、仍在路由表 / 管理后台域名 / 其他 Worker 域名的保护
 - 反向代理的路径 / 查询 / 请求体转发、Host 改写、Location 改写、Set-Cookie Domain 剥离、XML Content-Type 规范化、上游 502
 - `/favicon.ico` 透传、octet-stream 处理、源站缺失 / HTML / 异常时回退内置 ICO、HEAD、无 ASSETS 时的 204
 - `public/favicon.ico` 的 16 / 32 / 64 多尺寸 ICO 格式自检
