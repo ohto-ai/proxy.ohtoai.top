@@ -223,8 +223,23 @@ export async function bindHost(env, host, { force = false } = {}) {
     };
   }
 
+  // The domains/records endpoint replaces the Worker's whole custom domain
+  // list, so every domain already attached to this Worker must be included.
+  const existingOrigins = domains
+    .filter(
+      (domain) =>
+        domain && domain.service === workerName && domain.hostname && domain.hostname !== host,
+    )
+    .map((domain) => {
+      const origin = { hostname: domain.hostname };
+      if (domain.zone_id) origin.zone_id = domain.zone_id;
+      else if (domain.zone_name) origin.zone_name = domain.zone_name;
+      else origin.zone_name = zone.name;
+      return origin;
+    });
+
   const body = {
-    origins: [{ hostname: host, zone_name: zone.name }],
+    origins: [...existingOrigins, { hostname: host, zone_name: zone.name }],
     override_scope: true,
     override_existing_origin: Boolean(
       force && existing && existing.service !== workerName,

@@ -996,7 +996,11 @@ test("admin bind endpoint attaches domains and handles DNS conflicts", async (t)
   assert.equal(newPayload.alreadyBound, false);
   assert.ok(newPayload.boundHosts.includes("new.ohtoai.top"));
   assert.equal(originPuts.length, 1);
-  assert.deepEqual(originPuts[0].origins, [{ hostname: "new.ohtoai.top", zone_name: "ohtoai.top" }]);
+  // Existing domains of this Worker must be preserved in the full list.
+  assert.deepEqual(originPuts[0].origins, [
+    { hostname: "cos.ohtoai.top", zone_name: "ohtoai.top" },
+    { hostname: "new.ohtoai.top", zone_name: "ohtoai.top" },
+  ]);
   assert.equal(originPuts[0].override_existing_dns_record, false);
   assert.equal(originPuts[0].override_existing_origin, false);
 
@@ -1033,6 +1037,10 @@ test("admin bind endpoint attaches domains and handles DNS conflicts", async (t)
   assert.equal(bindForce.status, 200);
   assert.equal(originPuts.length, 2);
   assert.equal(originPuts[1].override_existing_dns_record, true);
+  assert.deepEqual(
+    originPuts[1].origins.map((origin) => origin.hostname),
+    ["cos.ohtoai.top", "new.ohtoai.top", "conflict.ohtoai.top"],
+  );
 
   // 4. Already bound to this Worker -> no API mutation.
   const bindAgain = await worker.fetch(

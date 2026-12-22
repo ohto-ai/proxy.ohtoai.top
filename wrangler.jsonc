@@ -16,15 +16,12 @@
     "run_worker_first": true
   },
 
-  // 每个需要反向代理的访问域名都必须作为自定义域名绑定到这个 Worker。
-  // 通过管理后台新增路由后，记得把新域名也加到这里并重新部署（或在控制台添加）。
-  "routes": [
-    { "pattern": "proxy.ohtoai.top", "custom_domain": true },
-    { "pattern": "cos.ohtoai.top", "custom_domain": true },
-    { "pattern": "con.xcon.ohtoai.top", "custom_domain": true },
-    { "pattern": "file.xcon.ohtoai.top", "custom_domain": true },
-    { "pattern": "beiklive.ohtoai.top", "custom_domain": true }
-  ],
+  // 注意：自定义域名（proxy.ohtoai.top、cos.ohtoai.top 等）不在 wrangler 配置里声明。
+  // wrangler deploy 的 routes/custom_domain 是全量替换语义——一旦在这里列出域名，
+  // 部署时就会把 Worker 上未列出的域名解绑（管理后台自动绑定的域名也会被覆盖掉）。
+  // 因此在 Cloudflare 控制台或管理后台绑定域名即可；部署不会改动现有绑定。
+  // 首次从零部署时，请先在 Cloudflare 控制台 Workers & Pages → proxy →
+  // Settings → Domains & Routes 添加 proxy.ohtoai.top 等自定义域名。
 
   "observability": {
     "enabled": true
