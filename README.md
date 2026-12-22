@@ -59,7 +59,7 @@
 ├── test/
 │   └── worker.test.js        # node:test 测试
 ├── .github/workflows/ci.yml  # 推送到 main / PR 时运行 npm test
-├── wrangler.jsonc            # Worker 配置、KV / Service Binding、自定义域名与变量
+├── wrangler.jsonc            # Worker 配置、KV / Service Binding 与环境变量
 ├── package.json
 └── .dev.vars.example         # 本地开发环境变量模板
 ```
@@ -129,21 +129,11 @@ npm run deploy
 `wrangler.jsonc` 中的关键配置：
 
 - `name: "proxy"` 与现有 Worker 名称一致，部署会更新原来的 Worker 及其 `ROUTES` 变量。
-- `routes` 同时包含管理域名 `proxy.ohtoai.top` 和现有业务自定义域名：
-
-  ```jsonc
-  "routes": [
-    { "pattern": "proxy.ohtoai.top", "custom_domain": true },
-    { "pattern": "cos.ohtoai.top", "custom_domain": true },
-    { "pattern": "con.xcon.ohtoai.top", "custom_domain": true },
-    { "pattern": "file.xcon.ohtoai.top", "custom_domain": true },
-    { "pattern": "beiklive.ohtoai.top", "custom_domain": true }
-  ]
-  ```
-
-  首次部署会给 `proxy.ohtoai.top` 自动创建 DNS 记录与证书。**以后在管理后台新增域名路由时，还需要把该域名作为自定义域名绑定到 `proxy` Worker**，否则流量不会到达 Worker。两种方式：
-  - **自动绑定（推荐）**：一次性配置 `CF_API_TOKEN`（见下文「自动绑定自定义域名」），之后在后台新增路由会自动绑定；
-  - **手动绑定**：把域名加到上面的 `routes` 后重新部署，或在 Cloudflare 控制台 Workers & Pages → proxy → Settings → Domains & Routes 中添加。
+- **自定义域名不在 `wrangler.jsonc` 的 `routes` 中声明**。`wrangler deploy` 的 `routes` / `custom_domain` 是**全量替换**语义：一旦在配置里列出自定义域名，部署时就会把 Worker 上未列出的域名解绑（管理后台自动绑定的域名也会被覆盖掉）。因此域名统一在管理后台或 Cloudflare 控制台维护，`npm run deploy` 不会改动现有绑定。
+  - 首次从零部署时，先在 Cloudflare 控制台 **Workers & Pages → proxy → Settings → Domains & Routes** 添加 `proxy.ohtoai.top`（以及需要代理的域名），或者临时在 `wrangler.jsonc` 写出完整域名列表后立即部署，再移除。
+  - **以后在管理后台新增域名路由时，还需要把该域名作为自定义域名绑定到 `proxy` Worker**，否则流量不会到达 Worker。两种方式：
+    - **自动绑定（推荐）**：一次性配置 `CF_API_TOKEN`（见下文「自动绑定自定义域名」），之后在后台新增路由会自动绑定，且绑定新域名时会保留该 Worker 已有的全部域名；
+    - **手动绑定**：在 Cloudflare 控制台 Workers & Pages → proxy → Settings → Domains & Routes 中添加。
 - `services` 绑定 `AUTH → sso-auth`，`/token` 与 `/internal/validate` 走内部 Service Binding。
 - `vars.ROUTES` 保留了原有的 4 条路由作为默认配置；管理后台首次保存后会写入 KV 并优先使用 KV。
 
@@ -175,10 +165,10 @@ npm run dev
 
 说明：
 
-- `wrangler dev` 会按 `wrangler.jsonc` 的自定义域名模拟请求，因此本地 `request.url` 的主机名仍是 `proxy.ohtoai.top`，**不要**把 `ADMIN_HOST` 覆盖成 `127.0.0.1`，否则管理后台无法命中。
+- `.dev.vars` 中把 `ADMIN_HOST` 覆盖为 `127.0.0.1`，本地访问 `http://127.0.0.1:8787` 时管理后台才能命中；生产环境使用 `wrangler.jsonc` 中默认的 `proxy.ohtoai.top`。
 - `.dev.vars` 中 `OAUTH_REDIRECT_URI` 改为 `http://127.0.0.1:8787/auth/callback`，与注册客户端时的本地回调一致。
 - 本地没有运行 `sso-auth` 时，Service Binding 处于 `not connected` 状态；`SSO_ALLOW_PUBLIC_FALLBACK=true` 允许回退到公网 `https://sso.ohtoai.top` 完成 OAuth。
-- `wrangler dev` 会把请求 URL 重写成 `http://proxy.ohtoai.top`，而浏览器发出的 `Origin` 是 `http://127.0.0.1:8787`；`.dev.vars` 中的 `ALLOWED_ORIGINS=http://127.0.0.1:8787` 让写接口的同源校验在本地放行。生产环境不设置该变量。
+- `.dev.vars` 中的 `ALLOWED_ORIGINS=http://127.0.0.1:8787` 是写接口的同源白名单，保证本地 `Origin` 可以通过校验；生产环境不设置该变量。
 - 本地 KV（路由配置与会话）由 Wrangler 模拟，不会读写线上数据。
 - 也可以只跑测试：
 
@@ -244,6 +234,7 @@ npm run dev
    - 新增路由或修改域名保存后自动绑定；域名没有 DNS 记录时会自动创建记录与证书。
    - 如果域名已存在 DNS 记录（例如原有的 GitHub Pages CNAME）或绑定在别的 Worker 上，后台会列出冲突记录并弹窗确认，确认后调用 Cloudflare 的覆盖选项绑定。
    - 绑定在别的 Worker 上的域名、已有 DNS 记录不会被静默修改，必须手动确认。
+   - 绑定新域名时会带上该 Worker 当前已绑定的全部域名一起提交（`domains/records` 是全量替换接口），不会影响已有域名。
    - 删除路由或重命名域名不会自动解绑旧域名（旧域名继续指向 Worker，但会返回 404）；如需清理可在 Cloudflare 控制台删除对应自定义域名。
 
 Zone 通过 Cloudflare API 按域名后缀自动查找（`woplay.ohtoai.top` → `ohtoai.top`），支持多个 Zone，但 Token 需要具备对应 Zone 的读取权限。`GET /api/admin/routes` 即使 Cloudflare API 权限不足也会正常返回路由配置，并在 `cloudflare.error` 中附带错误信息。
@@ -375,7 +366,7 @@ npx wrangler secret put CF_API_TOKEN          # 可选：自动绑定自定义�
 | 登录后回到 `/admin` 又跳登录 | 检查浏览器是否允许 Cookie、系统时间是否准确；本地开发确认访问的是 `127.0.0.1:8787` 且 `.dev.vars` 回调一致 |
 | API 返回 `503 SSO_UNAVAILABLE` | `sso-auth` 不可用或 `INTERNAL_SECRET` 不一致；查看 `npm run tail` 日志 |
 | 管理页面显示「尚未绑定 KV，只读模式」/ 保存返回 503 | 创建 KV 并确认 `wrangler.jsonc` 的 `ROUTES_KV` id 正确后重新部署 |
-| 保存路由后访问新域名仍 404 | 该域名还没有作为自定义域名绑定到 `proxy` Worker：在管理后台点「绑定」（需配置 `CF_API_TOKEN`），或加入 `wrangler.jsonc` 的 `routes` 重新部署 / 在 Cloudflare 控制台添加 |
+| 保存路由后访问新域名仍 404 | 该域名还没有作为自定义域名绑定到 `proxy` Worker：在管理后台点「绑定」（需配置 `CF_API_TOKEN`），或在 Cloudflare 控制台 Workers & Pages → proxy → Settings → Domains & Routes 添加 |
 | 后台提示「自动绑定自定义域名未启用」 | 设置 Secret `CF_API_TOKEN`：`npx wrangler secret put CF_API_TOKEN`；`CF_ACCOUNT_ID` 与 `WORKER_NAME` 已在 `wrangler.jsonc` 中配置 |
 | 绑定时报 `CF_AUTH_ERROR` / 权限不足 | API Token 缺少权限或 Zone 范围不对：参考「自动绑定自定义域名」表格补齐 `Workers Scripts:Edit`、`Workers Routes:Edit`、`DNS:Edit`、`Zone:Read`，并包含对应 Zone |
 | 绑定弹窗提示已有 DNS 记录或已绑定其他 Worker | 域名已有 DNS 记录（如 GitHub Pages CNAME）或属于其他 Worker；确认覆盖后会自动替换并绑定，取消则保持原状 |
@@ -418,7 +409,8 @@ npm test
 
 ## 十、迁移与说明
 
-- 原先是控制台直接新建的 `proxy` Worker，通过环境变量 `ROUTES` 配置路由；现在 `wrangler.jsonc` 的 `name`、`routes` 与 `vars.ROUTES` 保持与原部署一致，`npm run deploy` 会平滑更新同一个 Worker 并新增 `proxy.ohtoai.top` 自定义域名。
+- 原先是控制台直接新建的 `proxy` Worker，通过环境变量 `ROUTES` 配置路由；现在 `wrangler.jsonc` 的 `name` 与 `vars.ROUTES` 保持与原部署一致，`npm run deploy` 会平滑更新同一个 Worker。
+- 自定义域名（`proxy.ohtoai.top`、`cos.ohtoai.top` 等）在 Cloudflare 中绑定和管理，不再写入 `wrangler.jsonc` 的 `routes`，避免部署时全量替换导致解绑。
 - 原代码对 `content-type` 包含 `xml` 的响应一律改写，会误伤 `image/svg+xml` 等图片；现在只处理 `application/xml` 与 `text/xml`。
 - 原代码只改写 `Location` 的 hostname 并清空端口；现在按访客访问的完整 `host`（含本地端口）重写。
 - 管理后台的 SSO 客户端注册需要在部署前手动执行一次（见上文「部署」第 2 步）。
