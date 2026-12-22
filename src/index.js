@@ -1,4 +1,11 @@
 import {
+  CloudflareError,
+  bindHost,
+  cloudflareConfigured,
+  listBoundHosts,
+  workerNameFor,
+} from "./cloudflare.js";
+import {
   RouteConfigError,
   getRouteConfig,
   normalizeHost,
@@ -284,6 +291,8 @@ async function handleAdminApi(request, env, url) {
     response = await handleRoutesApi(request, env, url, auth.user);
   } else if (url.pathname === "/api/admin/test") {
     response = await handleTestApi(request, env, url);
+  } else if (url.pathname === "/api/admin/bind") {
+    response = await handleBindApi(request, env, url);
   } else {
     response = json({ error: "接口不存在。" }, 404);
   }
@@ -294,7 +303,7 @@ async function handleAdminApi(request, env, url) {
 async function handleRoutesApi(request, env, url, user) {
   if (request.method === "GET" || request.method === "HEAD") {
     const state = await getRouteConfig(env);
-    return json(adminStatePayload(env, state, user));
+    return json(await adminStatePayload(env, state, user));
   }
 
   if (request.method !== "PUT" && request.method !== "DELETE") {
@@ -317,7 +326,7 @@ async function handleRoutesApi(request, env, url, user) {
     const defaults = parseEnvRoutes(env.ROUTES);
     const hasDefaults = Object.keys(defaults).length > 0;
     return json(
-      adminStatePayload(
+      await adminStatePayload(
         env,
         {
           routes: defaults,
@@ -355,7 +364,7 @@ async function handleRoutesApi(request, env, url, user) {
   }
 
   return json(
-    adminStatePayload(
+    await adminStatePayload(
       env,
       {
         routes: record.routes,
@@ -368,6 +377,58 @@ async function handleRoutesApi(request, env, url, user) {
       user,
     ),
   );
+}
+
+async function handleBindApi(request, env, url) {
+  if (request.method !== "POST") {
+    return json({ error: "仅支持 POST 请求。" }, 405, { allow: "POST" });
+  }
+
+  const originError = sameOriginCheck(request, url, env);
+  if (originError) return originError;
+
+  if (!cloudflareConfigured(env)) {
+    return json(
+      {
+        error: "未配置 CF_API_TOKEN 与 CF_ACCOUNT_ID，无法自动绑定域名。",
+        code: "CF_NOT_CONFIGURED",
+      },
+      503,
+    );
+  }
+
+  let body;
+  try {
+    const raw = await request.text();
+    if (raw.length > 4096) return json({ error: "请求内容过大。" }, 413);
+    body = JSON.parse(raw);
+  } catch {
+    return json({ error: "请求内容不是有效的 JSON。" }, 400);
+  }
+
+  const host = normalizeHost(body && body.host);
+  if (!host) return json({ error: "缺少有效的 host 参数。" }, 400);
+
+  const config = await getRouteConfig(env);
+  if (!config.routes[host]) {
+    return json({ error: "未找到该域名的路由，请先保存路由。" }, 404);
+  }
+
+  try {
+    const result = await bindHost(env, host, {
+      force: Boolean(body && body.force === true),
+    });
+    if (result.conflict) {
+      return json({ error: result.message, ...result }, 409);
+    }
+    return json(result);
+  } catch (error) {
+    if (error instanceof CloudflareError) {
+      return json({ error: error.message, code: error.code }, error.status);
+    }
+    console.error("绑定自定义域名失败:", errorMessage(error));
+    return json({ error: "绑定自定义域名失败，请稍后重试。" }, 500);
+  }
 }
 
 async function handleTestApi(request, env, url) {
@@ -423,8 +484,8 @@ async function probeOrigin(origin) {
   }
 }
 
-function adminStatePayload(env, state, user) {
-  return {
+async function adminStatePayload(env, state, user) {
+  const payload = {
     user: {
       sub: user.sub || "",
       email: user.email || "",
@@ -437,7 +498,24 @@ function adminStatePayload(env, state, user) {
     updatedAt: state.updatedAt || null,
     routes: state.routes,
     defaults: state.defaults,
+    cloudflare: {
+      configured: cloudflareConfigured(env),
+      workerName: workerNameFor(env),
+      boundHosts: [],
+      error: null,
+    },
   };
+
+  if (payload.cloudflare.configured) {
+    try {
+      payload.cloudflare.boundHosts = await listBoundHosts(env);
+    } catch (error) {
+      payload.cloudflare.error = errorMessage(error);
+      console.error("读取 Cloudflare 自定义域名失败:", payload.cloudflare.error);
+    }
+  }
+
+  return payload;
 }
 
 function routeErrorResponse(error) {

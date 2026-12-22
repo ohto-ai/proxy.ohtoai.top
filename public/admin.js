@@ -9,6 +9,9 @@ const els = {
   statSource: document.getElementById("stat-source"),
   statUpdated: document.getElementById("stat-updated"),
   kvNotice: document.getElementById("kv-notice"),
+  cfNotice: document.getElementById("cf-notice"),
+  cfNoticeTitle: document.getElementById("cf-notice-title"),
+  cfNoticeText: document.getElementById("cf-notice-text"),
   errorNotice: document.getElementById("error-notice"),
   errorMessage: document.getElementById("error-message"),
   retryButton: document.getElementById("retry-button"),
@@ -40,6 +43,12 @@ const state = {
   source: "none",
   kvBound: false,
   kvError: false,
+  cloudflare: {
+    configured: false,
+    workerName: "proxy",
+    boundHosts: [],
+    error: null,
+  },
   updatedAt: null,
   filter: "",
   loaded: false,
@@ -156,6 +165,13 @@ function applyState(data) {
   state.source = data.source || "none";
   state.kvBound = Boolean(data.kvBound);
   state.kvError = Boolean(data.kvError);
+  const cf = data.cloudflare || {};
+  state.cloudflare = {
+    configured: Boolean(cf.configured),
+    workerName: cf.workerName || "proxy",
+    boundHosts: Array.isArray(cf.boundHosts) ? [...cf.boundHosts] : [],
+    error: cf.error || null,
+  };
   state.updatedAt = data.updatedAt || null;
   state.loaded = true;
   state.testResults = new Map();
@@ -214,12 +230,35 @@ function renderMeta() {
   els.statUpdated.title = state.updatedAt || "";
 
   els.kvNotice.hidden = state.kvBound;
+  renderCloudflareNotice();
   els.loading.hidden = state.loaded;
   els.errorNotice.hidden = true;
 
   els.resetButton.hidden = !(state.kvBound && state.source === "kv");
   els.addButton.disabled = !state.kvBound;
   els.addButton.title = state.kvBound ? "" : "未绑定 KV，无法在线保存";
+}
+
+function renderCloudflareNotice() {
+  const cf = state.cloudflare;
+  if (!cf.configured) {
+    els.cfNotice.hidden = false;
+    els.cfNoticeTitle.textContent = "自动绑定自定义域名未启用";
+    els.cfNoticeText.textContent =
+      "未配置 CF_API_TOKEN，新增域名路由后仍需在 Cloudflare 手动把域名绑定到 Worker。配置 Token 后保存路由会自动绑定。";
+    return;
+  }
+  if (cf.error) {
+    els.cfNotice.hidden = false;
+    els.cfNoticeTitle.textContent = "无法读取自定义域名绑定状态";
+    els.cfNoticeText.textContent = `${cf.error}（保存路由后仍会尝试绑定）`;
+    return;
+  }
+  els.cfNotice.hidden = true;
+}
+
+function isHostBound(host) {
+  return state.cloudflare.boundHosts.includes(host);
 }
 
 function visibleEntries() {
@@ -277,7 +316,21 @@ function createRow(host, origin) {
   icon.innerHTML =
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M9 7h8v8"/></svg>';
   link.append(document.createTextNode(host), icon);
-  hostBox.append(link);
+
+  const hostLine = document.createElement("div");
+  hostLine.className = "host-line";
+  hostLine.append(link);
+  if (state.cloudflare.configured) {
+    const bound = isHostBound(host);
+    const badge = document.createElement("span");
+    badge.className = `bind-badge ${bound ? "is-bound" : "is-unbound"}`;
+    badge.textContent = bound ? "已绑定" : "未绑定";
+    badge.title = bound
+      ? `${host} 已绑定为 ${state.cloudflare.workerName} Worker 的自定义域名`
+      : `${host} 尚未绑定到 ${state.cloudflare.workerName} Worker`;
+    hostLine.append(badge);
+  }
+  hostBox.append(hostLine);
 
   // Origin
   const originBox = document.createElement("div");
@@ -313,6 +366,12 @@ function createRow(host, origin) {
       button.disabled = true;
       button.title = "未绑定 KV，无法在线修改";
     }
+  }
+  if (state.cloudflare.configured && !isHostBound(host)) {
+    const bindButton = miniButton("绑定", "bind");
+    bindButton.classList.add("mini-bind");
+    bindButton.title = `把 ${host} 绑定为 ${state.cloudflare.workerName} Worker 的自定义域名`;
+    actions.append(bindButton);
   }
   actions.append(testButton, editButton, deleteButton);
 
@@ -389,6 +448,53 @@ function handleRowAction(event) {
   else if (action === "copy") copyOrigin(host);
   else if (action === "edit") openEditDialog(host);
   else if (action === "delete") deleteRoute(host);
+  else if (action === "bind") bindRouteHost(host, false);
+}
+
+async function bindRouteHost(host, force = false) {
+  try {
+    const result = await api("/api/admin/bind", {
+      method: "POST",
+      body: JSON.stringify({ host, force }),
+    });
+    if (result && Array.isArray(result.boundHosts)) {
+      state.cloudflare.boundHosts = [...result.boundHosts];
+    } else if (!state.cloudflare.boundHosts.includes(host)) {
+      state.cloudflare.boundHosts.push(host);
+    }
+    renderList();
+    showToast(
+      result && result.alreadyBound
+        ? `域名 ${host} 已绑定到 Worker`
+        : `已绑定自定义域名：${host}`,
+    );
+    return { ok: true };
+  } catch (error) {
+    if (error.redirecting) return { ok: false, redirecting: true };
+
+    if (error.status === 409 && error.payload && error.payload.conflict) {
+      if (!force) {
+        const payload = error.payload;
+        const records = Array.isArray(payload.records) ? payload.records : [];
+        const recordText = records
+          .map(
+            (record) =>
+              `${record.type} → ${record.content}${record.proxied ? "（已代理）" : ""}`,
+          )
+          .join("\n");
+        const detail =
+          payload.reason === "origin"
+            ? `域名 ${host} 当前已绑定到 Worker "${payload.existingService}"。\n覆盖后会改为指向 ${state.cloudflare.workerName}，是否继续？`
+            : `域名 ${host} 已存在以下 DNS 记录：\n${recordText || "（无详细信息）"}\n\n绑定为 Worker 自定义域名会覆盖这些记录，是否继续？`;
+        if (window.confirm(detail)) return await bindRouteHost(host, true);
+        showToast(`已取消绑定 ${host}，可稍后在列表中点击「绑定」重试`, true);
+        return { ok: false, cancelled: true };
+      }
+    }
+
+    showToast(`绑定 ${host} 失败：${error.message}`, true);
+    return { ok: false, error };
+  }
 }
 
 async function testRoute(host) {
@@ -469,7 +575,7 @@ async function submitForm(event) {
   if (state.saving) return;
   hideFormError();
 
-  const host = els.hostInput.value.trim().toLowerCase();
+  const host = els.hostInput.value.trim().toLowerCase().replace(/\.+$/, "");
   const origin = els.originInput.value.trim();
   const editingHost = state.editingHost;
 
@@ -513,7 +619,13 @@ async function submitForm(event) {
     applyState(data);
     render();
     els.dialog.close();
-    showToast(editingHost === null ? "路由已添加" : "路由已更新");
+    const hostChanged = editingHost === null || editingHost !== host;
+    if (state.cloudflare.configured && hostChanged) {
+      showToast("路由已保存，正在绑定自定义域名…");
+      await bindRouteHost(host, false);
+    } else {
+      showToast(editingHost === null ? "路由已添加" : "路由已更新");
+    }
   } catch (error) {
     if (error.redirecting) return;
     showFormError(error.message);

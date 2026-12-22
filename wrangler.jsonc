@@ -58,10 +58,16 @@
 
     // 默认路由（向后兼容旧版手动配置的 ROUTES 环境变量）。
     // 管理后台保存路由后会写入 KV 并优先于这里；重置后回退到这里。
-    "ROUTES": "{\"cos.ohtoai.top\":\"https://album-1255316209.cos.ap-shanghai.myqcloud.com\",\"con.xcon.ohtoai.top\":\"http://xcon.top:8797\",\"file.xcon.ohtoai.top\":\"http://xcon.top:8798\",\"beiklive.ohtoai.top\":\"https://beiklive.top\"}"
+    "ROUTES": "{\"cos.ohtoai.top\":\"https://album-1255316209.cos.ap-shanghai.myqcloud.com\",\"con.xcon.ohtoai.top\":\"http://xcon.top:8797\",\"file.xcon.ohtoai.top\":\"http://xcon.top:8798\",\"beiklive.ohtoai.top\":\"https://beiklive.top\"}",
+
+    // 自动绑定自定义域名（可选）：配置 CF_API_TOKEN 后，管理后台新增域名路由
+    // 会自动把域名绑定到 Worker（遇到已有 DNS 记录时会在后台弹窗确认覆盖）。
+    "CF_ACCOUNT_ID": "56b7a606dea43d8763922a42d711c0b3",
+    "WORKER_NAME": "proxy"
   }
 
   // 机密不要写在这里，请使用 `npx wrangler secret put`：
   //   OAUTH_CLIENT_SECRET  注册 SSO 客户端 proxy 时返回的 secret
   //   INTERNAL_SECRET      与 sso-auth 的 INTERNAL_SECRET 相同
+  //   CF_API_TOKEN         可选；具备 Workers Scripts:Edit + Zone DNS:Edit / Workers Routes:Edit / Zone:Read 的 API Token
 }

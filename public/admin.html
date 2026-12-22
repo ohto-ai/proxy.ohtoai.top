@@ -96,6 +96,13 @@
         </div>
       </div>
 
+      <div class="notice notice-info" id="cf-notice" hidden>
+        <div>
+          <strong id="cf-notice-title">自动绑定未启用</strong>
+          <p id="cf-notice-text"></p>
+        </div>
+      </div>
+
       <div class="notice notice-error" id="error-notice" role="alert" hidden>
         <div>
           <strong>加载失败</strong>
@@ -154,7 +161,7 @@
         <label class="field">
           <span>访问域名</span>
           <input id="route-host" type="text" maxlength="253" autocomplete="off" spellcheck="false" placeholder="例如 cos.ohtoai.top" required />
-          <small>需要先在 Cloudflare 将该域名（自定义域名）绑定到 <code>proxy</code> Worker，流量才会到达这里。</small>
+          <small>配置 <code>CF_API_TOKEN</code> 后保存时会自动绑定为 Worker 自定义域名；否则需要在 Cloudflare 手动绑定。</small>
         </label>
         <label class="field">
           <span>源站地址</span>

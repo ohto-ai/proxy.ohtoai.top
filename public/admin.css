@@ -503,6 +503,10 @@ kbd {
   border-left: 3px solid var(--danger);
 }
 
+.notice-info {
+  border-left: 3px solid var(--accent);
+}
+
 /* ------------------------------------------------------------------ */
 /* Panel                                                               */
 /* ------------------------------------------------------------------ */
@@ -691,6 +695,46 @@ kbd {
   flex-direction: column;
   gap: 3px;
   min-width: 0;
+}
+
+.host-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bind-badge {
+  flex: none;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.bind-badge.is-bound {
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+  color: color-mix(in srgb, var(--ok) 82%, var(--text));
+}
+
+.bind-badge.is-unbound {
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+  color: var(--warn);
+}
+
+.mini-button.mini-bind {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+}
+
+.mini-button.mini-bind:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
 }
 
 .host-link {

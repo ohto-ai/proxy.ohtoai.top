@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import worker from "../src/index.js";
+import { clearCloudflareCache } from "../src/cloudflare.js";
 import {
   ROUTES_KEY,
   clearRouteCache,
@@ -127,6 +128,7 @@ function createAuthBinding(env, options = {}) {
 
 function createEnv(overrides = {}, authOptions = {}) {
   clearRouteCache();
+  clearCloudflareCache();
   const kv = new MemoryKV();
   const assets = createAssets();
   const env = {
@@ -853,6 +855,271 @@ test("admin test endpoint probes only configured hosts", async (t) => {
     env,
   );
   assert.equal(badBody.status, 400);
+});
+
+/* ------------------------------------------------------------------ */
+/* Cloudflare custom domain auto-binding                               */
+/* ------------------------------------------------------------------ */
+
+test("admin routes state reports cloudflare auto-binding as disabled without a token", async () => {
+  const { env } = createEnv();
+  const { sessionCookie } = await login(env);
+
+  const stateRes = await worker.fetch(
+    withCookie(adminRequest("/api/admin/routes"), sessionCookie),
+    env,
+  );
+  assert.equal(stateRes.status, 200);
+  const state = await stateRes.json();
+  assert.deepEqual(state.cloudflare, {
+    configured: false,
+    workerName: "proxy",
+    boundHosts: [],
+    error: null,
+  });
+
+  const bind = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/bind", {
+        method: "POST",
+        body: JSON.stringify({ host: "cos.ohtoai.top" }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(bind.status, 503);
+  assert.equal((await bind.json()).code, "CF_NOT_CONFIGURED");
+});
+
+test("admin bind endpoint attaches domains and handles DNS conflicts", async (t) => {
+  const { env } = createEnv({ CF_API_TOKEN: "cf-token", CF_ACCOUNT_ID: "acct-1" });
+  const { sessionCookie } = await login(env);
+
+  const domains = [{ hostname: "cos.ohtoai.top", service: "proxy", environment: "production" }];
+  const dnsByHost = {
+    "conflict.ohtoai.top": [
+      {
+        id: "rec-1",
+        name: "conflict.ohtoai.top",
+        type: "CNAME",
+        content: "someone.github.io",
+        proxied: true,
+        ttl: 1,
+      },
+    ],
+  };
+  const requests = [];
+  const originPuts = [];
+
+  mockGlobalFetch(t, async (url, init = {}) => {
+    const parsed = new URL(url);
+    const method = init.method || "GET";
+    const body = init.body ? JSON.parse(init.body) : null;
+    requests.push({
+      method,
+      path: parsed.pathname,
+      search: parsed.search,
+      body,
+      authorization: new Headers(init.headers || {}).get("authorization"),
+    });
+
+    if (parsed.pathname === "/client/v4/accounts/acct-1/workers/domains" && method === "GET") {
+      return Response.json({ success: true, result: domains });
+    }
+    if (parsed.pathname === "/client/v4/zones" && method === "GET") {
+      const name = parsed.searchParams.get("name");
+      return Response.json({
+        success: true,
+        result: name === "ohtoai.top" ? [{ id: "zone-1", name: "ohtoai.top" }] : [],
+      });
+    }
+    if (parsed.pathname === "/client/v4/zones/zone-1/dns_records" && method === "GET") {
+      return Response.json({ success: true, result: dnsByHost[parsed.searchParams.get("name")] || [] });
+    }
+    if (
+      parsed.pathname === "/client/v4/accounts/acct-1/workers/scripts/proxy/domains/records" &&
+      method === "PUT"
+    ) {
+      originPuts.push(body);
+      for (const origin of body.origins) {
+        if (!domains.some((domain) => domain.hostname === origin.hostname)) {
+          domains.push({ hostname: origin.hostname, service: "proxy", environment: "production" });
+        }
+      }
+      return Response.json({ success: true, result: null });
+    }
+    return Response.json(
+      { success: false, errors: [{ message: `unexpected ${method} ${parsed.pathname}` }] },
+      { status: 404 },
+    );
+  });
+
+  // Save routes (the PUT response includes the Cloudflare binding snapshot).
+  const put = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/routes", {
+        method: "PUT",
+        body: JSON.stringify({
+          routes: {
+            "cos.ohtoai.top": "https://album.example.com",
+            "new.ohtoai.top": "https://new.example.com",
+            "conflict.ohtoai.top": "https://conflict.example.com",
+            "other.example": "https://other.example.com",
+          },
+        }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(put.status, 200);
+  const savedState = await put.json();
+  assert.equal(savedState.cloudflare.configured, true);
+  assert.deepEqual(savedState.cloudflare.boundHosts, ["cos.ohtoai.top"]);
+  assert.ok(requests.some((item) => item.authorization === "Bearer cf-token"));
+
+  // 1. Brand-new host: no DNS records -> attach directly.
+  const bindNew = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/bind", {
+        method: "POST",
+        body: JSON.stringify({ host: "new.ohtoai.top" }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(bindNew.status, 200);
+  const newPayload = await bindNew.json();
+  assert.equal(newPayload.ok, true);
+  assert.equal(newPayload.alreadyBound, false);
+  assert.ok(newPayload.boundHosts.includes("new.ohtoai.top"));
+  assert.equal(originPuts.length, 1);
+  assert.deepEqual(originPuts[0].origins, [{ hostname: "new.ohtoai.top", zone_name: "ohtoai.top" }]);
+  assert.equal(originPuts[0].override_existing_dns_record, false);
+  assert.equal(originPuts[0].override_existing_origin, false);
+
+  // 2. Existing DNS record without force -> 409 with record details, no PUT.
+  const bindConflict = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/bind", {
+        method: "POST",
+        body: JSON.stringify({ host: "conflict.ohtoai.top" }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(bindConflict.status, 409);
+  const conflictPayload = await bindConflict.json();
+  assert.equal(conflictPayload.conflict, true);
+  assert.equal(conflictPayload.reason, "dns");
+  assert.equal(conflictPayload.records[0].type, "CNAME");
+  assert.equal(conflictPayload.records[0].content, "someone.github.io");
+  assert.equal(originPuts.length, 1);
+
+  // 3. Same host with force -> override existing DNS record.
+  const bindForce = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/bind", {
+        method: "POST",
+        body: JSON.stringify({ host: "conflict.ohtoai.top", force: true }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(bindForce.status, 200);
+  assert.equal(originPuts.length, 2);
+  assert.equal(originPuts[1].override_existing_dns_record, true);
+
+  // 4. Already bound to this Worker -> no API mutation.
+  const bindAgain = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/bind", {
+        method: "POST",
+        body: JSON.stringify({ host: "cos.ohtoai.top" }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(bindAgain.status, 200);
+  assert.equal((await bindAgain.json()).alreadyBound, true);
+  assert.equal(originPuts.length, 2);
+
+  // 5. Host not in the route table -> 404.
+  const notInRoutes = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/bind", {
+        method: "POST",
+        body: JSON.stringify({ host: "unknown.ohtoai.top" }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(notInRoutes.status, 404);
+
+  // 6. No zone found for the host -> 400.
+  const noZone = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/bind", {
+        method: "POST",
+        body: JSON.stringify({ host: "other.example" }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(noZone.status, 400);
+  assert.match((await noZone.json()).error, /Zone/);
+
+  // 7. CSRF / auth checks.
+  const crossOrigin = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/bind", {
+        method: "POST",
+        headers: { origin: "https://evil.example" },
+        body: JSON.stringify({ host: "new.ohtoai.top" }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(crossOrigin.status, 403);
+
+  const unauthorized = await worker.fetch(
+    adminRequest("/api/admin/bind", {
+      method: "POST",
+      body: JSON.stringify({ host: "new.ohtoai.top" }),
+    }),
+    env,
+  );
+  assert.equal(unauthorized.status, 401);
+});
+
+test("admin routes state surfaces Cloudflare API permission errors without failing", async (t) => {
+  const { env } = createEnv({ CF_API_TOKEN: "bad-token", CF_ACCOUNT_ID: "acct-1" });
+  const { sessionCookie } = await login(env);
+
+  mockGlobalFetch(t, async () =>
+    Response.json(
+      { success: false, errors: [{ message: "Authentication error" }] },
+      { status: 403 },
+    ),
+  );
+
+  const res = await worker.fetch(
+    withCookie(adminRequest("/api/admin/routes"), sessionCookie),
+    env,
+  );
+  assert.equal(res.status, 200);
+  const state = await res.json();
+  assert.equal(state.cloudflare.configured, true);
+  assert.deepEqual(state.cloudflare.boundHosts, []);
+  assert.match(state.cloudflare.error, /权限不足/);
 });
 
 /* ------------------------------------------------------------------ */

@@ -8,6 +8,7 @@
 - `proxy.ohtoai.top` 管理后台：SSO 登录保护、路由搜索、新增 / 编辑 / 删除、源站连通性测试、恢复到环境变量默认配置
 - 兼容旧版 `ROUTES` 环境变量：KV 没有保存过配置时回退到 `ROUTES`；后台「恢复默认」会删除 KV 覆盖
 - 路由表在每个 Worker isolate 内存中缓存 60 秒，代理请求不再逐次读取 KV（KV 读消耗降低 99% 以上）；后台保存 / 重置会立即刷新当前 isolate 缓存
+- 可选自动绑定自定义域名：配置 `CF_API_TOKEN` 后，在后台新增 / 修改域名会自动调用 Cloudflare API 把域名绑定到 `proxy` Worker；遇到已有 DNS 记录或其他 Worker 的域名时会弹窗确认是否覆盖
 - 后端零第三方运行时依赖，前端零构建步骤；`node --test` 覆盖代理、SSO、管理 API 与 favicon 逻辑
 - `workers_dev` 与预览地址关闭，只通过自定义域名访问
 
@@ -140,7 +141,9 @@ npm run deploy
   ]
   ```
 
-  首次部署会给 `proxy.ohtoai.top` 自动创建 DNS 记录与证书。**以后在管理后台新增域名路由时，也要把这个域名作为自定义域名绑定到 `proxy` Worker**（加到上面的 `routes` 后重新部署，或在 Cloudflare 控制台 Workers & Pages → proxy → Settings → Domains & Routes 中添加），否则流量不会到达 Worker。
+  首次部署会给 `proxy.ohtoai.top` 自动创建 DNS 记录与证书。**以后在管理后台新增域名路由时，还需要把该域名作为自定义域名绑定到 `proxy` Worker**，否则流量不会到达 Worker。两种方式：
+  - **自动绑定（推荐）**：一次性配置 `CF_API_TOKEN`（见下文「自动绑定自定义域名」），之后在后台新增路由会自动绑定；
+  - **手动绑定**：把域名加到上面的 `routes` 后重新部署，或在 Cloudflare 控制台 Workers & Pages → proxy → Settings → Domains & Routes 中添加。
 - `services` 绑定 `AUTH → sso-auth`，`/token` 与 `/internal/validate` 走内部 Service Binding。
 - `vars.ROUTES` 保留了原有的 4 条路由作为默认配置；管理后台首次保存后会写入 KV 并优先使用 KV。
 
@@ -193,6 +196,7 @@ npm run dev
 - **配置概况**：顶部显示路由数量、配置来源（`KV 存储` / `环境变量 ROUTES` / `空`）和最近保存时间。
 - **路由列表**：按域名排序，展示访问域名（可点击新窗口打开）与源站地址；支持搜索过滤域名或源站。
 - **新增 / 编辑**：填写访问域名与源站地址后立即写入 KV；编辑时可以同时改域名（重命名）或源站。域名不能是管理后台域名，也不能重复。
+- **自定义域名绑定状态**：配置 `CF_API_TOKEN` 后，每条路由会显示 `已绑定` / `未绑定` 徽标；未绑定的域名可以点「绑定」。新增或改域名的路由保存后会自动尝试绑定：没有 DNS 记录时直接绑定；已有 DNS 记录或已绑定到其他 Worker 时会弹出确认，确认后覆盖并绑定。未配置 Token 时页面顶部会提示需手动绑定。
 - **测试**：对已保存的路由发起一次服务端 `GET` 探测（8 秒超时，仅能测试路由表中已存在的域名），显示 `HTTP 状态码 + 耗时`。
 - **复制**：一键复制源站地址。
 - **删除**：确认后从 KV 路由表移除；访问该域名将返回 404。
@@ -208,8 +212,41 @@ npm run dev
 | `PUT` | `/api/admin/routes` | 请求体 `{ "routes": { "host": "origin" } }`，全量校验并写入 KV；校验同源 `Origin` |
 | `DELETE` | `/api/admin/routes` | 删除 KV 覆盖，回退到 `ROUTES` 环境变量 |
 | `POST` | `/api/admin/test` | 请求体 `{ "host": "..." }`，探测该域名路由的源站根路径，返回 `{ ok, status, ms }` |
+| `POST` | `/api/admin/bind` | 请求体 `{ "host": "...", "force": false }`，把路由表中的域名绑定为 `proxy` Worker 自定义域名（需要 `CF_API_TOKEN`）；已有 DNS 记录 / 其他 Worker 域名时返回 `409` 与冲突详情，带 `force: true` 才覆盖 |
 
 管理 API 未登录返回 `401 { code: "AUTH_REQUIRED", loginUrl }`，SSO 未配置返回 `503`，跨站写请求返回 `403`。
+
+### 自动绑定自定义域名（可选）
+
+默认不配置时管理后台只管理路由表；配置一个 Cloudflare API Token 后，保存新路由会自动绑定自定义域名，不需要每次去 Cloudflare 控制台手动操作。
+
+1. 在 Cloudflare 控制台 **My Profile → API Tokens → Create Token → Create Custom Token** 创建 Token：
+
+   | 权限 | 资源范围 |
+   | --- | --- |
+   | `Account` → `Workers Scripts` → `Edit` | 你的账户（OhtoAi） |
+   | `Zone` → `Workers Routes` → `Edit` | `ohtoai.top`（或包含所有代理域名的 Zone） |
+   | `Zone` → `DNS` → `Edit` | `ohtoai.top` |
+   | `Zone` → `Zone` → `Read` | `ohtoai.top` |
+
+   也可以从「Edit Cloudflare Workers」模板开始，再确认包含 Zone 的 `DNS:Edit` 与 `Zone:Read`。
+
+2. 写入 Secret（一次性）：
+
+   ```bash
+   npx wrangler secret put CF_API_TOKEN
+   ```
+
+   `wrangler.jsonc` 的 `vars` 已配置 `CF_ACCOUNT_ID` 与 `WORKER_NAME`（默认 `proxy`）。
+
+3. 配置完成后刷新管理后台：
+   - 每条路由显示 `已绑定` / `未绑定`，未绑定的可点「绑定」。
+   - 新增路由或修改域名保存后自动绑定；域名没有 DNS 记录时会自动创建记录与证书。
+   - 如果域名已存在 DNS 记录（例如原有的 GitHub Pages CNAME）或绑定在别的 Worker 上，后台会列出冲突记录并弹窗确认，确认后调用 Cloudflare 的覆盖选项绑定。
+   - 绑定在别的 Worker 上的域名、已有 DNS 记录不会被静默修改，必须手动确认。
+   - 删除路由或重命名域名不会自动解绑旧域名（旧域名继续指向 Worker，但会返回 404）；如需清理可在 Cloudflare 控制台删除对应自定义域名。
+
+Zone 通过 Cloudflare API 按域名后缀自动查找（`woplay.ohtoai.top` → `ohtoai.top`），支持多个 Zone，但 Token 需要具备对应 Zone 的读取权限。`GET /api/admin/routes` 即使 Cloudflare API 权限不足也会正常返回路由配置，并在 `cloudflare.error` 中附带错误信息。
 
 ---
 
@@ -283,12 +320,15 @@ npm run dev
 | `OAUTH_REDIRECT_URI` | `https://proxy.ohtoai.top/auth/callback` | 与注册的 `redirect_uri` 逐字符一致；本地在 `.dev.vars` 覆盖 |
 | `OAUTH_SCOPES` | `openid profile email offline_access` | 请求的 scope；`offline_access` 用于刷新令牌 |
 | `ROUTES` | 见 `wrangler.jsonc` | 默认路由表（JSON 字符串或对象）；KV 无记录时生效 |
+| `CF_ACCOUNT_ID` | `56b7a606dea43d8763922a42d711c0b3` | Cloudflare 账户 ID；与 `CF_API_TOKEN` 一起启用自动绑定 |
+| `WORKER_NAME` | `proxy` | 自动绑定自定义域名时使用的 Worker 名称 |
 
 ### Secrets
 
 ```bash
 npx wrangler secret put OAUTH_CLIENT_SECRET   # SSO 客户端 secret
 npx wrangler secret put INTERNAL_SECRET       # 与 sso-auth 的 INTERNAL_SECRET 相同
+npx wrangler secret put CF_API_TOKEN          # 可选：自动绑定自定义域名（见上文权限）
 ```
 
 ### 仅本地 `.dev.vars`
@@ -335,7 +375,10 @@ npx wrangler secret put INTERNAL_SECRET       # 与 sso-auth 的 INTERNAL_SECRET
 | 登录后回到 `/admin` 又跳登录 | 检查浏览器是否允许 Cookie、系统时间是否准确；本地开发确认访问的是 `127.0.0.1:8787` 且 `.dev.vars` 回调一致 |
 | API 返回 `503 SSO_UNAVAILABLE` | `sso-auth` 不可用或 `INTERNAL_SECRET` 不一致；查看 `npm run tail` 日志 |
 | 管理页面显示「尚未绑定 KV，只读模式」/ 保存返回 503 | 创建 KV 并确认 `wrangler.jsonc` 的 `ROUTES_KV` id 正确后重新部署 |
-| 保存路由后访问新域名仍 404 | 该域名还没有作为自定义域名绑定到 `proxy` Worker；加入 `wrangler.jsonc` 的 `routes` 重新部署，或在 Cloudflare 控制台添加 |
+| 保存路由后访问新域名仍 404 | 该域名还没有作为自定义域名绑定到 `proxy` Worker：在管理后台点「绑定」（需配置 `CF_API_TOKEN`），或加入 `wrangler.jsonc` 的 `routes` 重新部署 / 在 Cloudflare 控制台添加 |
+| 后台提示「自动绑定自定义域名未启用」 | 设置 Secret `CF_API_TOKEN`：`npx wrangler secret put CF_API_TOKEN`；`CF_ACCOUNT_ID` 与 `WORKER_NAME` 已在 `wrangler.jsonc` 中配置 |
+| 绑定时报 `CF_AUTH_ERROR` / 权限不足 | API Token 缺少权限或 Zone 范围不对：参考「自动绑定自定义域名」表格补齐 `Workers Scripts:Edit`、`Workers Routes:Edit`、`DNS:Edit`、`Zone:Read`，并包含对应 Zone |
+| 绑定弹窗提示已有 DNS 记录或已绑定其他 Worker | 域名已有 DNS 记录（如 GitHub Pages CNAME）或属于其他 Worker；确认覆盖后会自动替换并绑定，取消则保持原状 |
 | 新域名返回 `404 未配置的域名: xxx` | Worker 收到了请求但路由表里没有这个域名：在管理后台添加并保存 |
 | 修改路由后部分边缘节点短时间仍旧值 | Cloudflare KV 是最终一致的，通常很快同步 |
 | 访问代理域名 `/favicon.ico` 拿到的是通用箭头图标 | 源站没有可用图标（404 / HTML / XML / 超时），已回退到内置图标；如源站有图标请检查其 `/favicon.ico` 是否返回图片类型 |
@@ -364,6 +407,7 @@ npm test
 - SSO 登录（PKCE / state / 一次性 state / issuer 校验 / 回调错误）、会话 Cookie、Bearer 鉴权、退出登录、认证服务不可用时的 503
 - 管理 API 鉴权、同源校验、路由增删改查、KV 持久化与回退、空路由保存、连通性测试
 - 路由配置的 60 秒 isolate 缓存（重复代理请求不重复读 KV，保存 / 重置后立即刷新）
+- Cloudflare 自动绑定：新增域名、已存在 DNS 记录时的 409 冲突与 `force` 覆盖、已绑定跳过、Zone 未找到、权限错误降级展示
 - 反向代理的路径 / 查询 / 请求体转发、Host 改写、Location 改写、Set-Cookie Domain 剥离、XML Content-Type 规范化、上游 502
 - `/favicon.ico` 透传、octet-stream 处理、源站缺失 / HTML / 异常时回退内置 ICO、HEAD、无 ASSETS 时的 204
 - `public/favicon.ico` 的 16 / 32 / 64 多尺寸 ICO 格式自检
