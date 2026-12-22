@@ -167,17 +167,41 @@ function render() {
   renderList();
 }
 
-function renderUser() {
+let userRenderToken = 0;
+
+async function avatarUrlForEmail(email, size = 96) {
+  const normalized = String(email || "").trim().toLowerCase();
+  if (!normalized) return "";
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(normalized));
+  const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `https://avatar.ohtoai.top/avatar/${hash}?s=${size}&d=identicon`;
+}
+
+async function renderUser() {
   const { email = "", name = "" } = state.user;
   const label = email || name;
+  const token = ++userRenderToken;
   if (!label) {
     els.userChip.hidden = true;
     return;
   }
   els.userChip.hidden = false;
-  els.userAvatar.textContent = (name || email).trim().charAt(0) || "?";
+  const initial = (name || email).trim().charAt(0) || "?";
+  els.userAvatar.textContent = initial;
   els.userEmail.textContent = email || name;
   els.userChip.title = name ? `${name} · ${email}` : email;
+  const url = await avatarUrlForEmail(email);
+  if (!url || token !== userRenderToken) return;
+  const img = document.createElement("img");
+  img.alt = "";
+  img.width = 28;
+  img.height = 28;
+  img.referrerPolicy = "no-referrer";
+  img.addEventListener("error", () => {
+    if (token === userRenderToken) els.userAvatar.textContent = initial;
+  }, { once: true });
+  img.src = url;
+  els.userAvatar.replaceChildren(img);
 }
 
 function renderMeta() {

@@ -308,12 +308,20 @@ kbd {
   flex: none;
   width: 28px;
   height: 28px;
+  overflow: hidden;
   background: var(--accent);
   color: var(--accent-ink);
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 700;
   text-transform: uppercase;
+}
+
+.user-avatar img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 
 .user-email {
