@@ -86,7 +86,7 @@ async function handleAdminHost(request, env, url) {
   }
   if (path === "/admin.css" || path === "/admin.js" || path === "/theme.js") {
     return serveAsset(request, env, path, {
-      cacheControl: "public, max-age=300",
+      cacheControl: "no-cache",
     });
   }
   if (path === "/auth/login") {
