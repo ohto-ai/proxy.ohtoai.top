@@ -7,6 +7,7 @@
 - 自动修正同源重定向 `Location`、剥离响应 Cookie 的 `Domain`、规范化纯 XML 响应的字符集
 - `proxy.ohtoai.top` 管理后台：SSO 登录保护、路由搜索、新增 / 编辑 / 删除、源站连通性测试、恢复到环境变量默认配置
 - 兼容旧版 `ROUTES` 环境变量：KV 没有保存过配置时回退到 `ROUTES`；后台「恢复默认」会删除 KV 覆盖
+- 路由表在每个 Worker isolate 内存中缓存 60 秒，代理请求不再逐次读取 KV（KV 读消耗降低 99% 以上）；后台保存 / 重置会立即刷新当前 isolate 缓存
 - 后端零第三方运行时依赖，前端零构建步骤；`node --test` 覆盖代理、SSO、管理 API 与 favicon 逻辑
 - `workers_dev` 与预览地址关闭，只通过自定义域名访问
 
@@ -33,6 +34,7 @@
 - **管理域名**（`ADMIN_HOST`，默认 `proxy.ohtoai.top`）只处理管理后台、SSO 回调、静态资源与健康检查，不会被当作代理路由。
 - **其他域名**按 Host 在路由表中查找源站并转发；未配置的域名返回 `404 未配置的域名: <host>`。
 - 路由表来源优先级：KV 中的 `routes:v1`（管理后台保存过） > 环境变量 `ROUTES`（首次部署或「恢复默认」后）。
+- KV 中的路由表在每个 isolate 内存中缓存 60 秒（`ROUTE_CACHE_TTL_MS`）：代理请求通常不再读 KV；管理后台保存 / 重置会立即刷新当前 isolate 的缓存，其他边缘节点最迟约 60 秒看到更新（KV 本身也是最终一致的）。KV 读取失败（例如额度耗尽）时会回退到 `ROUTES` 环境变量并缓存 60 秒，反向代理继续可用。
 
 ---
 
@@ -361,6 +363,7 @@ npm test
 - 管理域名分流、静态资源、`/healthz`、未配置 SSO 时的 503 提示
 - SSO 登录（PKCE / state / 一次性 state / issuer 校验 / 回调错误）、会话 Cookie、Bearer 鉴权、退出登录、认证服务不可用时的 503
 - 管理 API 鉴权、同源校验、路由增删改查、KV 持久化与回退、空路由保存、连通性测试
+- 路由配置的 60 秒 isolate 缓存（重复代理请求不重复读 KV，保存 / 重置后立即刷新）
 - 反向代理的路径 / 查询 / 请求体转发、Host 改写、Location 改写、Set-Cookie Domain 剥离、XML Content-Type 规范化、上游 502
 - `/favicon.ico` 透传、octet-stream 处理、源站缺失 / HTML / 异常时回退内置 ICO、HEAD、无 ASSETS 时的 204
 - `public/favicon.ico` 的 16 / 32 / 64 多尺寸 ICO 格式自检

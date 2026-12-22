@@ -5,6 +5,7 @@ import test from "node:test";
 import worker from "../src/index.js";
 import {
   ROUTES_KEY,
+  clearRouteCache,
   normalizeHost,
   normalizeOrigin,
   parseEnvRoutes,
@@ -125,6 +126,7 @@ function createAuthBinding(env, options = {}) {
 }
 
 function createEnv(overrides = {}, authOptions = {}) {
+  clearRouteCache();
   const kv = new MemoryKV();
   const assets = createAssets();
   const env = {
@@ -1009,6 +1011,66 @@ test("KV read failures fall back to the ROUTES environment variable", async (t) 
   const res = await worker.fetch(hostRequest("cos.ohtoai.top", "/"), env);
   assert.equal(res.status, 200);
   assert.equal(await res.text(), "env fallback");
+});
+
+test("route config is cached in isolate memory for 60 seconds", async (t) => {
+  const { env, kv } = createEnv();
+  const { sessionCookie } = await login(env);
+  const calls = mockGlobalFetch(t, async () => new Response("ok", { status: 200 }));
+
+  let gets = 0;
+  let puts = 0;
+  const originalGet = kv.get.bind(kv);
+  const originalPut = kv.put.bind(kv);
+  kv.get = async (key) => {
+    gets += 1;
+    return originalGet(key);
+  };
+  kv.put = async (key, value) => {
+    puts += 1;
+    return originalPut(key, value);
+  };
+
+  // Repeated proxy requests hit the isolate cache after the first KV read.
+  await worker.fetch(hostRequest("cos.ohtoai.top", "/a"), env);
+  await worker.fetch(hostRequest("cos.ohtoai.top", "/b"), env);
+  assert.equal(gets, 1);
+  assert.equal(calls[0].url, "https://album-1255316209.cos.ap-shanghai.myqcloud.com/a");
+  assert.equal(calls[1].url, "https://album-1255316209.cos.ap-shanghai.myqcloud.com/b");
+
+  // Saving through the admin API writes KV once and refreshes the cache.
+  const put = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/routes", {
+        method: "PUT",
+        body: JSON.stringify({
+          routes: { "cos.ohtoai.top": "https://updated-origin.example" },
+        }),
+      }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(put.status, 200);
+  assert.equal(puts, 1);
+  const getsAfterSave = gets;
+  await worker.fetch(hostRequest("cos.ohtoai.top", "/c"), env);
+  assert.equal(calls[2].url, "https://updated-origin.example/c");
+  assert.equal(gets, getsAfterSave);
+
+  // Deleting the KV override also refreshes the cache to the ROUTES defaults.
+  const reset = await worker.fetch(
+    withCookie(
+      adminRequest("/api/admin/routes", { method: "DELETE" }),
+      sessionCookie,
+    ),
+    env,
+  );
+  assert.equal(reset.status, 200);
+  const getsAfterReset = gets;
+  await worker.fetch(hostRequest("con.xcon.ohtoai.top", "/"), env);
+  assert.equal(calls[3].url, "http://xcon.top:8797/");
+  assert.equal(gets, getsAfterReset);
 });
 
 /* ------------------------------------------------------------------ */

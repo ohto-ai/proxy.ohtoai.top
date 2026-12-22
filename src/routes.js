@@ -10,6 +10,17 @@
 export const ROUTES_KEY = "routes:v1";
 export const MAX_ROUTES = 500;
 export const MAX_ORIGIN_LENGTH = 2048;
+// 每个 Worker isolate 在内存中缓存 KV 路由表 60 秒，避免每个代理请求都读一次 KV。
+// 后台保存 / 重置会立即刷新当前 isolate 的缓存；其他边缘节点最迟 60 秒生效。
+export const ROUTE_CACHE_TTL_MS = 60_000;
+
+// { stored, kvError, expiresAt } | null
+let kvCache = null;
+
+/** 清空 isolate 内的路由缓存（测试与重置使用）。 */
+export function clearRouteCache() {
+  kvCache = null;
+}
 
 // 仅允许普通域名 / IPv4 / localhost 形式的主机名，不含端口、路径或协议。
 const HOST_RE =
@@ -131,6 +142,31 @@ export function validateRouteMap(input, adminHost = "") {
   return { routes: out };
 }
 
+async function readKvRoutes(env, now) {
+  if (kvCache && kvCache.expiresAt > now) return kvCache;
+
+  let stored = null;
+  let kvError = false;
+  try {
+    const raw = await env.ROUTES_KV.get(ROUTES_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (isPlainObject(parsed) && isPlainObject(parsed.routes)) {
+        stored = {
+          routes: sanitizeRouteMap(parsed.routes),
+          updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
+        };
+      }
+    }
+  } catch (error) {
+    kvError = true;
+    console.error("读取路由配置 KV 失败:", error instanceof Error ? error.message : error);
+  }
+
+  kvCache = { stored, kvError, expiresAt: now + ROUTE_CACHE_TTL_MS };
+  return kvCache;
+}
+
 /**
  * Load the effective route configuration.
  *
@@ -145,21 +181,9 @@ export async function getRouteConfig(env) {
   let kvError = false;
 
   if (env.ROUTES_KV) {
-    try {
-      const raw = await env.ROUTES_KV.get(ROUTES_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (isPlainObject(parsed) && isPlainObject(parsed.routes)) {
-          stored = {
-            routes: sanitizeRouteMap(parsed.routes),
-            updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
-          };
-        }
-      }
-    } catch (error) {
-      kvError = true;
-      console.error("读取路由配置 KV 失败:", error instanceof Error ? error.message : error);
-    }
+    const entry = await readKvRoutes(env, Date.now());
+    stored = entry.stored;
+    kvError = entry.kvError;
   }
 
   if (stored) {
@@ -212,6 +236,13 @@ export async function saveRouteConfig(env, rawRoutes, adminHost = "") {
       500,
     );
   }
+
+  // Make the new routes visible immediately in this isolate.
+  kvCache = {
+    stored: { routes: record.routes, updatedAt: record.updatedAt },
+    kvError: false,
+    expiresAt: Date.now() + ROUTE_CACHE_TTL_MS,
+  };
   return record;
 }
 
@@ -231,4 +262,11 @@ export async function resetRouteConfig(env) {
       500,
     );
   }
+
+  // Next lookup should fall back to ROUTES without re-reading KV immediately.
+  kvCache = {
+    stored: null,
+    kvError: false,
+    expiresAt: Date.now() + ROUTE_CACHE_TTL_MS,
+  };
 }
