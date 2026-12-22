@@ -9,8 +9,8 @@
     <title>Proxy 路由管理 · OhtoAi</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="alternate icon" href="/favicon.ico" sizes="any" />
-    <link rel="stylesheet" href="/admin.css?v=4" />
-    <script src="/theme.js?v=4"></script>
+    <link rel="stylesheet" href="/admin.css?v=5" />
+    <script src="/theme.js?v=5"></script>
   </head>
   <body>
     <div class="backdrop" aria-hidden="true">
@@ -146,6 +146,16 @@
           <p class="empty-hint" id="empty-hint">点击右上角「新增路由」，添加第一个“域名 → 源站”映射。</p>
         </div>
       </section>
+
+      <section class="panel orphan-panel" id="orphan-panel" hidden aria-labelledby="orphan-title">
+        <div class="panel-head">
+          <div class="panel-title-wrap">
+            <h2 class="panel-title" id="orphan-title">已绑定但未配置路由的域名</h2>
+            <span class="panel-count" id="orphan-count"></span>
+          </div>
+        </div>
+        <div class="route-list" id="orphan-list" aria-live="polite"></div>
+      </section>
     </main>
 
     <footer class="site-footer">
@@ -178,6 +188,6 @@
     </dialog>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script type="module" src="/admin.js?v=4"></script>
+    <script type="module" src="/admin.js?v=5"></script>
   </body>
 </html>

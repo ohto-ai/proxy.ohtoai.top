@@ -519,6 +519,14 @@ kbd {
   -webkit-backdrop-filter: blur(var(--blur)) saturate(140%);
 }
 
+.orphan-panel {
+  margin-top: 16px;
+}
+
+.orphan-row .origin-code {
+  color: var(--warn);
+}
+
 .panel-head {
   display: flex;
   align-items: center;

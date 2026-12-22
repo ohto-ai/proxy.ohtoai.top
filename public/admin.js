@@ -20,6 +20,9 @@ const els = {
   resetButton: document.getElementById("reset-button"),
   addButton: document.getElementById("add-button"),
   routeList: document.getElementById("route-list"),
+  orphanPanel: document.getElementById("orphan-panel"),
+  orphanCount: document.getElementById("orphan-count"),
+  orphanList: document.getElementById("orphan-list"),
   loading: document.getElementById("loading"),
   emptyState: document.getElementById("empty-state"),
   emptyTitle: document.getElementById("empty-title"),
@@ -76,6 +79,7 @@ function bindEvents() {
     renderList();
   });
   els.routeList.addEventListener("click", handleRowAction);
+  els.orphanList.addEventListener("click", handleRowAction);
   els.dialogCancel.addEventListener("click", () => els.dialog.close());
   els.form.addEventListener("submit", submitForm);
   els.dialog.addEventListener("close", () => {
@@ -296,6 +300,59 @@ function renderList() {
   for (const [host, origin] of entries) {
     els.routeList.append(createRow(host, origin));
   }
+  renderOrphans();
+}
+
+function renderOrphans() {
+  if (!els.orphanPanel || !els.orphanList) return;
+  const orphans = state.cloudflare.configured
+    ? state.cloudflare.boundHosts
+        .filter(
+          (host) =>
+            host !== state.adminHost &&
+            !Object.prototype.hasOwnProperty.call(state.routes, host),
+        )
+        .sort()
+    : [];
+
+  els.orphanList.replaceChildren();
+  els.orphanPanel.hidden = orphans.length === 0;
+  els.orphanCount.textContent = `${orphans.length} 个`;
+  for (const host of orphans) {
+    els.orphanList.append(createOrphanRow(host));
+  }
+}
+
+function createOrphanRow(host) {
+  const row = document.createElement("article");
+  row.className = "route-row orphan-row";
+  row.dataset.host = host;
+
+  const hostBox = document.createElement("div");
+  hostBox.className = "route-host";
+  const link = document.createElement("a");
+  link.className = "host-link";
+  link.href = `${location.protocol}//${host}/`;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.textContent = host;
+  hostBox.append(link);
+
+  const infoBox = document.createElement("div");
+  infoBox.className = "route-origin";
+  const code = document.createElement("code");
+  code.className = "origin-code";
+  code.textContent = "未配置路由";
+  infoBox.append(code);
+
+  const actions = document.createElement("div");
+  actions.className = "route-actions";
+  const unbindButton = miniButton("解绑", "unbind");
+  unbindButton.title = `解绑 ${host} 的自定义域名`;
+  actions.append(unbindButton);
+
+  row.append(hostBox, infoBox, actions);
+  return row;
 }
 
 function createRow(host, origin) {
@@ -458,7 +515,7 @@ function handleRowAction(event) {
   else if (action === "unbind") {
     if (
       window.confirm(
-        `确定解绑 ${host} 的自定义域名吗？\n解绑后该域名不再路由到 ${state.cloudflare.workerName} Worker，但路由配置仍保留。`,
+        `确定解绑 ${host} 的自定义域名吗？\n解绑后该域名不再路由到 ${state.cloudflare.workerName} Worker。`,
       )
     ) {
       unbindRouteHost(host);
