@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="theme-color" content="#07090c" id="theme-color" />
+    <title>Proxy 路由管理 · OhtoAi</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="alternate icon" href="/favicon.ico" sizes="any" />
+    <link rel="stylesheet" href="/admin.css" />
+    <script src="/theme.js"></script>
+  </head>
+  <body>
+    <div class="backdrop" aria-hidden="true">
+      <div class="backdrop-glow backdrop-glow-a"></div>
+      <div class="backdrop-glow backdrop-glow-b"></div>
+      <div class="backdrop-grid"></div>
+    </div>
+
+    <header class="masthead">
+      <div class="shell masthead-inner">
+        <a class="brand" href="/admin" aria-label="Proxy 路由管理">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter">
+              <path d="M4 8.5h13" />
+              <path d="M13.5 4.5 17.5 8.5l-4 4" />
+              <path d="M20 15.5H7" />
+              <path d="M10.5 11.5 6.5 15.5l4 4" />
+            </svg>
+          </span>
+          <span class="brand-text">
+            <span class="brand-title">OhtoAi Proxy</span>
+            <span class="brand-subtitle">Route Admin</span>
+          </span>
+        </a>
+
+        <div class="toolbar">
+          <span class="user-chip" id="user-chip" title="当前登录账号" hidden>
+            <span class="user-avatar" id="user-avatar" aria-hidden="true"></span>
+            <span class="user-email" id="user-email"></span>
+          </span>
+          <button class="icon-button theme-toggle" id="theme-toggle" type="button" aria-label="切换主题" title="切换主题">
+            <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z" />
+            </svg>
+            <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.66 6.34l1.41-1.41" />
+            </svg>
+          </button>
+          <a class="icon-button" href="/auth/logout" id="logout-link" aria-label="退出登录" title="退出登录">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 4H5.5v16H9" />
+              <path d="M15 8l4 4-4 4" />
+              <path d="M19 12H9" />
+            </svg>
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main class="shell main">
+      <section class="hero">
+        <div class="hero-copy">
+          <p class="eyebrow"><span class="pulse" aria-hidden="true"></span>Reverse proxy control</p>
+          <h1>路由管理</h1>
+          <p class="lede">
+            管理每个访问域名对应的源站地址。修改会保存到 Cloudflare KV，并在下一次请求时生效，无需重新部署 Worker。
+          </p>
+        </div>
+        <div class="hero-stats" aria-label="配置概况">
+          <div class="stat">
+            <span class="stat-label">路由</span>
+            <strong class="stat-value" id="stat-count">—</strong>
+          </div>
+          <div class="stat">
+            <span class="stat-label">配置来源</span>
+            <strong class="stat-value" id="stat-source">—</strong>
+          </div>
+          <div class="stat">
+            <span class="stat-label">最近保存</span>
+            <strong class="stat-value stat-value-small" id="stat-updated">—</strong>
+          </div>
+        </div>
+      </section>
+
+      <div class="notice notice-warn" id="kv-notice" hidden>
+        <div>
+          <strong>尚未绑定 KV，当前为只读模式</strong>
+          <p>
+            正在显示环境变量 <code>ROUTES</code> 中的路由。请创建 KV 命名空间并在
+            <code>wrangler.jsonc</code> 中绑定 <code>ROUTES_KV</code> 后重新部署，才能在线保存修改。
+          </p>
+        </div>
+      </div>
+
+      <div class="notice notice-error" id="error-notice" role="alert" hidden>
+        <div>
+          <strong>加载失败</strong>
+          <p id="error-message"></p>
+        </div>
+        <button class="button" id="retry-button" type="button">重试</button>
+      </div>
+
+      <section class="panel" aria-labelledby="routes-title">
+        <div class="panel-head">
+          <div class="panel-title-wrap">
+            <h2 class="panel-title" id="routes-title">域名路由</h2>
+            <span class="panel-count" id="route-count"></span>
+          </div>
+          <div class="panel-actions">
+            <label class="search">
+              <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" />
+              </svg>
+              <input id="search" type="search" placeholder="搜索域名或源站…" autocomplete="off" spellcheck="false" />
+              <kbd class="search-kbd">/</kbd>
+            </label>
+            <button class="button" id="reset-button" type="button" hidden>恢复默认</button>
+            <button class="button button-primary" id="add-button" type="button">＋ 新增路由</button>
+          </div>
+        </div>
+
+        <div class="route-list" id="route-list" aria-live="polite"></div>
+        <div class="loading" id="loading">正在加载路由…</div>
+        <div class="empty" id="empty-state" hidden>
+          <div class="empty-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter">
+              <path d="M4 8.5h13" />
+              <path d="M13.5 4.5 17.5 8.5l-4 4" />
+              <path d="M20 15.5H7" />
+              <path d="M10.5 11.5 6.5 15.5l4 4" />
+            </svg>
+          </div>
+          <p class="empty-title" id="empty-title">还没有配置任何路由</p>
+          <p class="empty-hint" id="empty-hint">点击右上角「新增路由」，添加第一个“域名 → 源站”映射。</p>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="shell footer-inner">
+        <p>proxy.ohtoai.top · 路由管理</p>
+        <p>登录由 sso.ohtoai.top 提供 · 配置保存在 Cloudflare KV</p>
+      </div>
+    </footer>
+
+    <dialog class="dialog" id="route-dialog" aria-labelledby="route-dialog-title">
+      <form class="form" id="route-form" novalidate>
+        <h2 class="dialog-title" id="route-dialog-title">新增路由</h2>
+        <label class="field">
+          <span>访问域名</span>
+          <input id="route-host" type="text" maxlength="253" autocomplete="off" spellcheck="false" placeholder="例如 cos.ohtoai.top" required />
+          <small>需要先在 Cloudflare 将该域名（自定义域名）绑定到 <code>proxy</code> Worker，流量才会到达这里。</small>
+        </label>
+        <label class="field">
+          <span>源站地址</span>
+          <input id="route-origin" type="text" maxlength="2048" autocomplete="off" spellcheck="false" placeholder="https://example.com 或 http://host:port" required />
+          <small>只支持 http:// 或 https:// 开头的完整地址；末尾的斜杠会自动去除。</small>
+        </label>
+        <p class="form-error" id="form-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <span class="dialog-spacer"></span>
+          <button class="button" id="dialog-cancel" type="button">取消</button>
+          <button class="button button-primary" id="dialog-submit" type="submit">保存</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script type="module" src="/admin.js"></script>
+  </body>
+</html>

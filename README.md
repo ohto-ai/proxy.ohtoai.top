@@ -1,0 +1,381 @@
+# proxy.ohtoai.top · 反向代理与路由管理
+
+部署在 Cloudflare Workers 上的多域名反向代理：把 `cos.ohtoai.top`、`con.xcon.ohtoai.top` 等访问域名按路由表转发到各自的源站。路由不再需要每次手动改环境变量——管理后台挂在 `proxy.ohtoai.top`，通过 **ohtoai SSO** 登录后即可在线增删改查，配置保存在 Cloudflare KV，保存后立即生效。
+
+- 按访问域名（Host）匹配源站，支持 `http://host:port` 与带路径前缀的源站
+- `/favicon.ico` 优先透传源站图标，源站没有时回退到项目内置的真实 ICO，不再把 COS 的 XML 错误页或 SPA 的 HTML 当图标返回
+- 自动修正同源重定向 `Location`、剥离响应 Cookie 的 `Domain`、规范化纯 XML 响应的字符集
+- `proxy.ohtoai.top` 管理后台：SSO 登录保护、路由搜索、新增 / 编辑 / 删除、源站连通性测试、恢复到环境变量默认配置
+- 兼容旧版 `ROUTES` 环境变量：KV 没有保存过配置时回退到 `ROUTES`；后台「恢复默认」会删除 KV 覆盖
+- 后端零第三方运行时依赖，前端零构建步骤；`node --test` 覆盖代理、SSO、管理 API 与 favicon 逻辑
+- `workers_dev` 与预览地址关闭，只通过自定义域名访问
+
+---
+
+## 架构
+
+```text
+                    ┌───────────────────────────────┐
+  proxy.ohtoai.top  │  Worker: proxy                │
+  ────────────────► │                               │
+                    │  /admin, /auth/*, /api/admin/* │──► ohtoai SSO (Service Binding)
+                    │  /favicon.ico, /admin.css ...  │──► ASSETS（public/）
+                    │  /api/admin/routes             │──► ROUTES_KV（routes:v1）
+                    └───────────────────────────────┘
+
+  cos.ohtoai.top              ┐
+  con.xcon.ohtoai.top         │
+  file.xcon.ohtoai.top        ├──► 同一个 Worker，按 Host 查路由表 ──► 各源站
+  beiklive.ohtoai.top         │
+  （其他绑定到 proxy 的域名）  ┘
+```
+
+- **管理域名**（`ADMIN_HOST`，默认 `proxy.ohtoai.top`）只处理管理后台、SSO 回调、静态资源与健康检查，不会被当作代理路由。
+- **其他域名**按 Host 在路由表中查找源站并转发；未配置的域名返回 `404 未配置的域名: <host>`。
+- 路由表来源优先级：KV 中的 `routes:v1`（管理后台保存过） > 环境变量 `ROUTES`（首次部署或「恢复默认」后）。
+
+---
+
+## 目录结构
+
+```text
+.
+├── src/
+│   ├── index.js              # Worker 入口：管理后台、SSO 路由、管理 API、反向代理、favicon
+│   ├── routes.js             # 路由表校验、ROUTES 解析、KV 读写
+│   └── sso.js                # 移植自 @ohtoai/sso-client 的 OAuth 2.1 / OIDC 客户端
+├── public/
+│   ├── admin.html            # /admin 管理页面
+│   ├── admin.css             # 深 / 浅主题与响应式样式
+│   ├── admin.js              # 路由列表、新增编辑对话框、连通性测试
+│   ├── theme.js              # 首屏主题初始化（避免闪烁）
+│   ├── favicon.svg           # 站点图标（SVG）
+│   └── favicon.ico           # 16 / 32 / 64 多尺寸真实 ICO（由脚本生成）
+├── scripts/
+│   └── build-favicon.mjs     # 纯 Node 生成 favicon.ico
+├── test/
+│   └── worker.test.js        # node:test 测试
+├── .github/workflows/ci.yml  # 推送到 main / PR 时运行 npm test
+├── wrangler.jsonc            # Worker 配置、KV / Service Binding、自定义域名与变量
+├── package.json
+└── .dev.vars.example         # 本地开发环境变量模板
+```
+
+---
+
+## 一、部署（首次接入 SSO）
+
+以下步骤在 `proxy.ohtoai.top` 仓库根目录执行，需要 Node.js 22+、已执行 `npx wrangler login`，且 `sso.ohtoai.top`（`sso-auth` Worker）已经部署。
+
+### 1. KV 命名空间
+
+仓库的 `wrangler.jsonc` 已绑定本项目创建好的 `ROUTES_KV`：
+
+```jsonc
+"kv_namespaces": [
+  { "binding": "ROUTES_KV", "id": "a49410b0fd5746e3bc2082d723eda1cd" }
+]
+```
+
+这个 KV 同时保存管理后台的路由配置（`routes:v1`）与 SSO 会话（`sso_session:*` / `sso_state:*`），key 前缀不同，互不冲突。
+
+如果换账户或重新部署到别处，先创建一个新的 KV 并替换 id：
+
+```bash
+npx wrangler kv namespace create ROUTES_KV
+```
+
+### 2. 注册 SSO 客户端
+
+参考 `sso.ohtoai.top/docs/integrate.md`。在 `../sso.ohtoai.top` 中执行（需要生产 SSO 的 `ADMIN_TOKEN`）：
+
+```bash
+cd ../sso.ohtoai.top
+SSO_ADMIN_TOKEN=... npm run register-client -- \
+  --origin https://sso.ohtoai.top \
+  --client-id proxy \
+  --name "反向代理管理" \
+  --redirect-uri https://proxy.ohtoai.top/auth/callback \
+  --redirect-uri http://127.0.0.1:8787/auth/callback \
+  --scope "openid profile email offline_access" \
+  --trusted \
+  --rotate-secret
+```
+
+- 输出的 `client_secret` 只显示一次，下一步写入 `OAUTH_CLIENT_SECRET`。
+- `--trusted` 让第一方应用跳过 Consent 页，首次登录后直接回到后台。
+- 同时登记了生产回调和本地开发回调；两个地址必须逐字符一致。
+- 客户端已存在时省略 `--rotate-secret` 可保留原 secret。
+
+### 3. 写入机密
+
+回到本项目根目录：
+
+```bash
+npx wrangler secret put OAUTH_CLIENT_SECRET   # 上一步返回的 client_secret
+npx wrangler secret put INTERNAL_SECRET       # 与 sso.ohtoai.top 的 sso-auth 中 INTERNAL_SECRET 相同
+```
+
+### 4. 部署
+
+```bash
+npm install
+npm run deploy
+```
+
+`wrangler.jsonc` 中的关键配置：
+
+- `name: "proxy"` 与现有 Worker 名称一致，部署会更新原来的 Worker 及其 `ROUTES` 变量。
+- `routes` 同时包含管理域名 `proxy.ohtoai.top` 和现有业务自定义域名：
+
+  ```jsonc
+  "routes": [
+    { "pattern": "proxy.ohtoai.top", "custom_domain": true },
+    { "pattern": "cos.ohtoai.top", "custom_domain": true },
+    { "pattern": "con.xcon.ohtoai.top", "custom_domain": true },
+    { "pattern": "file.xcon.ohtoai.top", "custom_domain": true },
+    { "pattern": "beiklive.ohtoai.top", "custom_domain": true }
+  ]
+  ```
+
+  首次部署会给 `proxy.ohtoai.top` 自动创建 DNS 记录与证书。**以后在管理后台新增域名路由时，也要把这个域名作为自定义域名绑定到 `proxy` Worker**（加到上面的 `routes` 后重新部署，或在 Cloudflare 控制台 Workers & Pages → proxy → Settings → Domains & Routes 中添加），否则流量不会到达 Worker。
+- `services` 绑定 `AUTH → sso-auth`，`/token` 与 `/internal/validate` 走内部 Service Binding。
+- `vars.ROUTES` 保留了原有的 4 条路由作为默认配置；管理后台首次保存后会写入 KV 并优先使用 KV。
+
+部署后打开 <https://proxy.ohtoai.top>，应重定向到 `sso.ohtoai.top` 登录页，登录后回到 `/admin`。
+
+### 5. 验证
+
+```bash
+curl -s https://proxy.ohtoai.top/healthz        # ok
+curl -sI https://cos.ohtoai.top/favicon.ico     # image/x-icon（源站没有图标时回退到内置 ICO）
+curl -sI https://con.xcon.ohtoai.top/           # 透传源站响应
+```
+
+---
+
+## 二、本地开发
+
+```bash
+npm install
+cp .dev.vars.example .dev.vars   # Windows 可用 copy
+```
+
+编辑 `.dev.vars`，填入 `OAUTH_CLIENT_SECRET` 与 `INTERNAL_SECRET`。`.dev.vars` 已被 `.gitignore` 忽略，不会被提交或部署。
+
+```bash
+npm run dev
+# 打开 http://127.0.0.1:8787
+```
+
+说明：
+
+- `wrangler dev` 会按 `wrangler.jsonc` 的自定义域名模拟请求，因此本地 `request.url` 的主机名仍是 `proxy.ohtoai.top`，**不要**把 `ADMIN_HOST` 覆盖成 `127.0.0.1`，否则管理后台无法命中。
+- `.dev.vars` 中 `OAUTH_REDIRECT_URI` 改为 `http://127.0.0.1:8787/auth/callback`，与注册客户端时的本地回调一致。
+- 本地没有运行 `sso-auth` 时，Service Binding 处于 `not connected` 状态；`SSO_ALLOW_PUBLIC_FALLBACK=true` 允许回退到公网 `https://sso.ohtoai.top` 完成 OAuth。
+- `wrangler dev` 会把请求 URL 重写成 `http://proxy.ohtoai.top`，而浏览器发出的 `Origin` 是 `http://127.0.0.1:8787`；`.dev.vars` 中的 `ALLOWED_ORIGINS=http://127.0.0.1:8787` 让写接口的同源校验在本地放行。生产环境不设置该变量。
+- 本地 KV（路由配置与会话）由 Wrangler 模拟，不会读写线上数据。
+- 也可以只跑测试：
+
+  ```bash
+  npm test
+  ```
+
+---
+
+## 三、管理后台（/admin）
+
+访问 `https://proxy.ohtoai.top/admin`（`/` 会跳转过去）：
+
+- **登录**：未登录时服务端直接 302 到 `/auth/login` → `https://sso.ohtoai.top/authorize`，回调 `https://proxy.ohtoai.top/auth/callback` 后签发本站 `proxy_session` HttpOnly Cookie，返回 `/admin`。
+- **配置概况**：顶部显示路由数量、配置来源（`KV 存储` / `环境变量 ROUTES` / `空`）和最近保存时间。
+- **路由列表**：按域名排序，展示访问域名（可点击新窗口打开）与源站地址；支持搜索过滤域名或源站。
+- **新增 / 编辑**：填写访问域名与源站地址后立即写入 KV；编辑时可以同时改域名（重命名）或源站。域名不能是管理后台域名，也不能重复。
+- **测试**：对已保存的路由发起一次服务端 `GET` 探测（8 秒超时，仅能测试路由表中已存在的域名），显示 `HTTP 状态码 + 耗时`。
+- **复制**：一键复制源站地址。
+- **删除**：确认后从 KV 路由表移除；访问该域名将返回 404。
+- **恢复默认**：删除 KV 中的在线配置，回退到 `wrangler.jsonc` 的 `vars.ROUTES`。
+- **只读模式**：如果没有绑定 `ROUTES_KV`，页面会显示警告并禁用新增 / 编辑 / 删除，只展示环境变量中的路由。
+- **退出登录**：`/auth/logout` 清除本站会话并显示退出页；SSO 全局会话仍在时再点「使用 SSO 重新登录」会静默登录。要退出全部应用，请前往 <https://sso.ohtoai.top/account>。
+
+也可以直接调用管理 API（需要登录 Cookie 或 `Authorization: Bearer <access_token>`）：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/admin/routes` | 返回当前用户、配置来源、KV 状态、有效路由与 `ROUTES` 默认值 |
+| `PUT` | `/api/admin/routes` | 请求体 `{ "routes": { "host": "origin" } }`，全量校验并写入 KV；校验同源 `Origin` |
+| `DELETE` | `/api/admin/routes` | 删除 KV 覆盖，回退到 `ROUTES` 环境变量 |
+| `POST` | `/api/admin/test` | 请求体 `{ "host": "..." }`，探测该域名路由的源站根路径，返回 `{ ok, status, ms }` |
+
+管理 API 未登录返回 `401 { code: "AUTH_REQUIRED", loginUrl }`，SSO 未配置返回 `503`，跨站写请求返回 `403`。
+
+---
+
+## 四、反向代理行为
+
+| 行为 | 说明 |
+| --- | --- |
+| 目标地址 | `源站 + 请求路径 + 查询串`；源站可带路径前缀（如 `https://example.com/base` → `/base/foo`） |
+| Host 头 | 改写为源站主机名（含端口，如 `xcon.top:8797`） |
+| 请求体 | `GET` / `HEAD` 以外的请求透传请求体与请求头 |
+| 重定向 | `Location` 解析后若主机名与源站相同，则改回访客访问的协议和 `Host`（含端口）；第三方重定向保持原样 |
+| Set-Cookie | 响应 Cookie 去掉 `Domain=` 属性，使浏览器把 Cookie 作用在当前代理域名上，而不是因域名不匹配被丢弃 |
+| XML 响应 | `application/xml` / `text/xml` 统一设为 `application/xml; charset=utf-8`；`image/svg+xml` 与 `application/xhtml+xml` 不受影响 |
+| 上游失败 | 返回 `502 Bad Gateway: 无法连接源站。`，并写入 Worker 日志 |
+| 未配置域名 | `404 未配置的域名: <host>` |
+
+### `ROUTES` 环境变量
+
+仍然兼容旧版配置格式（JSON 字符串或对象）：
+
+```json
+{
+  "cos.ohtoai.top": "https://album-1255316209.cos.ap-shanghai.myqcloud.com",
+  "con.xcon.ohtoai.top": "http://xcon.top:8797"
+}
+```
+
+- 只在 KV 中没有 `routes:v1` 记录时生效，作为默认路由。
+- 通过管理后台保存后，KV 中的路由表是完整列表（不再与 `ROUTES` 合并）；「恢复默认」会删除 KV 记录重新使用 `ROUTES`。
+- 校验规则：域名只能是不含端口 / 路径的主机名；源站必须是 `http://` 或 `https://` 开头的完整地址，不允许带用户名密码、查询串或 `#`；末尾斜杠自动去除；最多 500 条。
+
+---
+
+## 五、favicon.ico 处理
+
+之前直接把 `/favicon.ico` 转发给源站，会遇到：
+
+- 腾讯云 COS 等对象存储返回 `404` + XML 错误体；浏览器控制台报错，`dash.ohtoai.top` 自动抓取图标时也可能失败（它只接受图片内容类型）。
+- SPA 站点对任意路径回退 `200 text/html`，浏览器会把 HTML 当作图标。
+- `proxy.ohtoai.top` 自己（以及管理后台）没有真实图标。
+
+现在的处理：
+
+1. **管理域名**：`/favicon.ico` 由 `public/favicon.ico` 直出（16 / 32 / 64 三种尺寸的真实 ICO，`Content-Type: image/x-icon`，缓存 1 天）；另有 `favicon.svg` 给现代浏览器。
+2. **代理域名** `GET/HEAD /favicon.ico`：
+   - 以 5 秒超时向源站的 `/favicon.ico` 发请求；
+   - 仅当响应成功、`Content-Type` 为 `image/*`（或 `application/octet-stream`，按 `image/x-icon` 处理）且体积不超过 512 KB 时透传源站图标；
+   - 否则（404、XML / HTML 响应、超时、网络错误等）回退返回项目内置的 `public/favicon.ico`（`Cache-Control: public, max-age=3600`）；
+   - 没有绑定 `ASSETS` 时返回 `204 No Content`。
+3. **重新生成图标**：
+
+   ```bash
+   npm run favicon   # scripts/build-favicon.mjs，纯 Node 生成 public/favicon.ico
+   ```
+
+   图形与 `public/favicon.svg` 一致（青绿色方块 + 深色双向箭头），修改脚本里的坐标或配色后重新运行即可。
+
+> 如果 `dash.ohtoai.top` 之前已经缓存了失败结果（1 小时），部署修复后需等缓存过期或点手动刷新。
+
+---
+
+## 六、配置参考
+
+### `wrangler.jsonc` 变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `ADMIN_HOST` | `proxy.ohtoai.top` | 管理后台域名（只填主机名，不含端口 / 协议）；本地开发不要覆盖 |
+| `AUTH_ORIGIN` | `https://sso.ohtoai.top` | SSO 授权服务器 origin，必须与 `sso-auth` 的 `ISSUER` 一致 |
+| `OAUTH_CLIENT_ID` | `proxy` | 在 SSO 注册的客户端 ID |
+| `OAUTH_REDIRECT_URI` | `https://proxy.ohtoai.top/auth/callback` | 与注册的 `redirect_uri` 逐字符一致；本地在 `.dev.vars` 覆盖 |
+| `OAUTH_SCOPES` | `openid profile email offline_access` | 请求的 scope；`offline_access` 用于刷新令牌 |
+| `ROUTES` | 见 `wrangler.jsonc` | 默认路由表（JSON 字符串或对象）；KV 无记录时生效 |
+
+### Secrets
+
+```bash
+npx wrangler secret put OAUTH_CLIENT_SECRET   # SSO 客户端 secret
+npx wrangler secret put INTERNAL_SECRET       # 与 sso-auth 的 INTERNAL_SECRET 相同
+```
+
+### 仅本地 `.dev.vars`
+
+| 变量 | 说明 |
+| --- | --- |
+| `SSO_ALLOW_PUBLIC_FALLBACK` | 设为 `true` 时，Service Binding 不可用（本地 `not connected` 或 503）会回退到公网 `AUTH_ORIGIN`；生产不要设置 |
+| `ALLOWED_ORIGINS` | 逗号分隔的额外同源白名单（如 `http://127.0.0.1:8787`），用于本地 `wrangler dev` 下管理 API 写操作；生产不要设置 |
+
+### 路由与端点总览
+
+| 路径 | 鉴权 | 说明 |
+| --- | --- | --- |
+| 管理域名 `/` | 否 | 302 → `/admin` |
+| 管理域名 `/admin`、`/admin/`、`/admin.html` | SSO 会话 | 管理页面；未登录 302 → `/auth/login?return_to=...` |
+| `GET /auth/login` | 否 | 生成 state + PKCE，跳转 SSO `/authorize` |
+| `GET /auth/callback` | 否 | 校验 state、换取令牌、调用 `/internal/validate`、签发 `proxy_session` |
+| `GET/POST /auth/logout` | 否 | 删除本地会话并清除 Cookie，显示退出页 |
+| `GET /healthz` | 否 | 存活探针，返回 `ok` |
+| `GET /favicon.ico`、`/favicon.svg` | 否 | 管理站点图标 |
+| 其他域名任意路径 | 否 | 按路由表反向代理 |
+
+---
+
+## 七、安全说明
+
+- 浏览器只保存 `proxy_session` 随机 ID（`HttpOnly`、`SameSite=Lax`，HTTPS 下带 `Secure`，默认 7 天）；OAuth 访问令牌、刷新令牌与用户信息只保存在服务端 `ROUTES_KV`。
+- `/token` 与 `/internal/validate` 通过 Service Binding 调用 `sso-auth`，生产环境不回退公网；访问令牌每 30 秒到期前自动刷新并轮换刷新令牌，SSO 撤销/重置密码后下次请求即失效。
+- 管理 API 的写操作（`PUT` / `DELETE` / `POST`）校验同源 `Origin`；Cookie 为 `SameSite=Lax`。
+- 管理页面与动态响应带严格 CSP、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy` 与 `X-Robots-Tag: noindex, nofollow`。
+- 关闭 `workers_dev` 与预览地址，避免绕过仅绑定在自定义域名上的访问控制。
+- 源站地址由已登录 SSO 的管理员维护，`/api/admin/test` 只能测试路由表中已有的域名，不接受任意 URL。
+- 机密只通过 `wrangler secret` / `.dev.vars` 配置；`.dev.vars` 已被忽略。
+
+---
+
+## 八、故障排查
+
+| 现象 | 排查 |
+| --- | --- |
+| 打开 `/admin` 显示「管理后台尚未配置」 | 按提示补齐缺失项：`OAUTH_CLIENT_SECRET`、`INTERNAL_SECRET` 用 `wrangler secret put` 设置；`ROUTES_KV` / `AUTH` 检查 `wrangler.jsonc` 绑定后重新部署 |
+| 回调提示 `invalid_client` | `OAUTH_CLIENT_ID` / `OAUTH_CLIENT_SECRET` 与 SSO 注册结果不一致，或客户端 secret 被轮换 |
+| 回调提示 `invalid_grant` / 重定向错误页 | `OAUTH_REDIRECT_URI` 与注册的 `redirect_uri` 不完全一致（协议、端口、路径） |
+| 登录后回到 `/admin` 又跳登录 | 检查浏览器是否允许 Cookie、系统时间是否准确；本地开发确认访问的是 `127.0.0.1:8787` 且 `.dev.vars` 回调一致 |
+| API 返回 `503 SSO_UNAVAILABLE` | `sso-auth` 不可用或 `INTERNAL_SECRET` 不一致；查看 `npm run tail` 日志 |
+| 管理页面显示「尚未绑定 KV，只读模式」/ 保存返回 503 | 创建 KV 并确认 `wrangler.jsonc` 的 `ROUTES_KV` id 正确后重新部署 |
+| 保存路由后访问新域名仍 404 | 该域名还没有作为自定义域名绑定到 `proxy` Worker；加入 `wrangler.jsonc` 的 `routes` 重新部署，或在 Cloudflare 控制台添加 |
+| 新域名返回 `404 未配置的域名: xxx` | Worker 收到了请求但路由表里没有这个域名：在管理后台添加并保存 |
+| 修改路由后部分边缘节点短时间仍旧值 | Cloudflare KV 是最终一致的，通常很快同步 |
+| 访问代理域名 `/favicon.ico` 拿到的是通用箭头图标 | 源站没有可用图标（404 / HTML / XML / 超时），已回退到内置图标；如源站有图标请检查其 `/favicon.ico` 是否返回图片类型 |
+| `dash.ohtoai.top` 仍显示地球图标 | dash 会缓存失败结果 1 小时，等过期或在 dash 页面手动刷新 |
+| 本地 `npm run dev` 访问 `/admin` 返回 404 | 检查是否在 `.dev.vars` 覆盖了 `ADMIN_HOST=127.0.0.1`；删除该行即可 |
+| 本地登录提示无法连接 SSO | `.dev.vars` 中设置 `SSO_ALLOW_PUBLIC_FALLBACK=true`，并确认网络能访问 `sso.ohtoai.top` |
+
+查看线上实时日志：
+
+```bash
+npm run tail
+```
+
+---
+
+## 九、测试与 CI
+
+```bash
+npm test
+```
+
+`test/worker.test.js` 使用 `node:test` 与 `node:assert/strict`（只依赖 Node 内置模块），通过内存 KV、模拟 `ASSETS`、模拟 `AUTH` Service Binding 与 mock `fetch` 覆盖：
+
+- 路由表校验与 `ROUTES` 解析
+- 管理域名分流、静态资源、`/healthz`、未配置 SSO 时的 503 提示
+- SSO 登录（PKCE / state / 一次性 state / issuer 校验 / 回调错误）、会话 Cookie、Bearer 鉴权、退出登录、认证服务不可用时的 503
+- 管理 API 鉴权、同源校验、路由增删改查、KV 持久化与回退、空路由保存、连通性测试
+- 反向代理的路径 / 查询 / 请求体转发、Host 改写、Location 改写、Set-Cookie Domain 剥离、XML Content-Type 规范化、上游 502
+- `/favicon.ico` 透传、octet-stream 处理、源站缺失 / HTML / 异常时回退内置 ICO、HEAD、无 ASSETS 时的 204
+- `public/favicon.ico` 的 16 / 32 / 64 多尺寸 ICO 格式自检
+
+`.github/workflows/ci.yml` 在推送到 `main` 与 Pull Request 时运行 `npm test`。
+
+---
+
+## 十、迁移与说明
+
+- 原先是控制台直接新建的 `proxy` Worker，通过环境变量 `ROUTES` 配置路由；现在 `wrangler.jsonc` 的 `name`、`routes` 与 `vars.ROUTES` 保持与原部署一致，`npm run deploy` 会平滑更新同一个 Worker 并新增 `proxy.ohtoai.top` 自定义域名。
+- 原代码对 `content-type` 包含 `xml` 的响应一律改写，会误伤 `image/svg+xml` 等图片；现在只处理 `application/xml` 与 `text/xml`。
+- 原代码只改写 `Location` 的 hostname 并清空端口；现在按访客访问的完整 `host`（含本地端口）重写。
+- 管理后台的 SSO 客户端注册需要在部署前手动执行一次（见上文「部署」第 2 步）。
+
+## License
+
+[MIT](LICENSE)

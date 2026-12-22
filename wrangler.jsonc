@@ -1,0 +1,67 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "proxy",
+  "main": "src/index.js",
+  "compatibility_date": "2025-11-01",
+
+  // 只通过自定义域名访问，不开放 workers.dev / 预览地址。
+  "workers_dev": false,
+  "preview_urls": false,
+
+  // 所有请求都先经过 Worker：proxy.ohtoai.top 提供管理后台，
+  // 其余自定义域名按路由表反向代理到源站；静态文件由 Worker 通过 ASSETS 返回。
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+
+  // 每个需要反向代理的访问域名都必须作为自定义域名绑定到这个 Worker。
+  // 通过管理后台新增路由后，记得把新域名也加到这里并重新部署（或在控制台添加）。
+  "routes": [
+    { "pattern": "proxy.ohtoai.top", "custom_domain": true },
+    { "pattern": "cos.ohtoai.top", "custom_domain": true },
+    { "pattern": "con.xcon.ohtoai.top", "custom_domain": true },
+    { "pattern": "file.xcon.ohtoai.top", "custom_domain": true },
+    { "pattern": "beiklive.ohtoai.top", "custom_domain": true }
+  ],
+
+  "observability": {
+    "enabled": true
+  },
+
+  // 路由配置与管理后台 SSO 会话共用这个 KV（key 前缀不同，互不冲突）。
+  "kv_namespaces": [
+    {
+      "binding": "ROUTES_KV",
+      "id": "a49410b0fd5746e3bc2082d723eda1cd"
+    }
+  ],
+
+  // ohtoai SSO：/token 与 /internal/validate 走平台内部 Service Binding。
+  "services": [
+    {
+      "binding": "AUTH",
+      "service": "sso-auth"
+    }
+  ],
+
+  "vars": {
+    // 管理后台域名；本地开发在 .dev.vars 中覆盖为 127.0.0.1。
+    "ADMIN_HOST": "proxy.ohtoai.top",
+
+    // ohtoai SSO 配置（与 sso.ohtoai.top/docs/integrate.md 一致）。
+    "AUTH_ORIGIN": "https://sso.ohtoai.top",
+    "OAUTH_CLIENT_ID": "proxy",
+    "OAUTH_REDIRECT_URI": "https://proxy.ohtoai.top/auth/callback",
+    "OAUTH_SCOPES": "openid profile email offline_access",
+
+    // 默认路由（向后兼容旧版手动配置的 ROUTES 环境变量）。
+    // 管理后台保存路由后会写入 KV 并优先于这里；重置后回退到这里。
+    "ROUTES": "{\"cos.ohtoai.top\":\"https://album-1255316209.cos.ap-shanghai.myqcloud.com\",\"con.xcon.ohtoai.top\":\"http://xcon.top:8797\",\"file.xcon.ohtoai.top\":\"http://xcon.top:8798\",\"beiklive.ohtoai.top\":\"https://beiklive.top\"}"
+  }
+
+  // 机密不要写在这里，请使用 `npx wrangler secret put`：
+  //   OAUTH_CLIENT_SECRET  注册 SSO 客户端 proxy 时返回的 secret
+  //   INTERNAL_SECRET      与 sso-auth 的 INTERNAL_SECRET 相同
+}

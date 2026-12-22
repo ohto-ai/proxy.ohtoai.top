@@ -1,0 +1,25 @@
+# 本地开发环境变量：复制为 .dev.vars（已被 .gitignore 忽略，不会提交）
+#   cp .dev.vars.example .dev.vars
+#
+# wrangler.jsonc 里的 vars（ADMIN_HOST、AUTH_ORIGIN、ROUTES 等）在本地同样生效。
+# 注意：不要覆盖 ADMIN_HOST —— wrangler dev 会按 wrangler.jsonc 中的自定义域名
+# （proxy.ohtoai.top）模拟请求，覆盖成 127.0.0.1 反而会让管理后台无法命中。
+# 本地打开 http://127.0.0.1:8787 即可访问管理后台。
+
+# SSO 回调地址需要与注册 proxy 客户端时登记的 redirect_uri 完全一致
+AUTH_ORIGIN=https://sso.ohtoai.top
+OAUTH_CLIENT_ID=proxy
+OAUTH_REDIRECT_URI=http://127.0.0.1:8787/auth/callback
+
+# 以下机密填入真实值（不要提交本文件）：
+#   OAUTH_CLIENT_SECRET  注册 proxy 客户端时返回的 secret
+#   INTERNAL_SECRET      与 sso-auth 的 INTERNAL_SECRET 相同
+OAUTH_CLIENT_SECRET=
+INTERNAL_SECRET=
+
+# 本地没有运行 sso-auth 时，允许通过公网 https://sso.ohtoai.top 完成 OAuth
+SSO_ALLOW_PUBLIC_FALLBACK=true
+
+# 本地开发：wrangler dev 会把请求 URL 重写成 http://proxy.ohtoai.top，
+# 而浏览器发出的 Origin 是 http://127.0.0.1:8787；把本地地址加入写接口白名单。
+ALLOWED_ORIGINS=http://127.0.0.1:8787

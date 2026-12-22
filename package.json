@@ -1,0 +1,17 @@
+{
+  "name": "proxy-ohtoai-top",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker reverse proxy with an SSO-protected admin UI for host-to-origin routes.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail",
+    "test": "node --test",
+    "favicon": "node scripts/build-favicon.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

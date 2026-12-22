@@ -1,0 +1,23 @@
+# 本地环境变量与 Wrangler 状态
+.dev.vars
+.wrangler/
+node_modules/
+.wrangler-build/
+
+# 编辑器 / 工具运行时
+.vscode/
+.idea/
+.github/modernize/
+.zcode/
+.tmp-*/
+
+# 日志与临时文件
+*.log
+npm-debug.log*
+tmp/
+temp/
+*.tmp
+
+# 操作系统
+.DS_Store
+Thumbs.db
