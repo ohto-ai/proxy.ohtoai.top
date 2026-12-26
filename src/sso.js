@@ -401,12 +401,44 @@ export class SsoClient {
         email: body.email,
         name: body.name,
         scope: body.scope || "",
+        permissions: Array.isArray(body.permissions)
+          ? body.permissions.filter((item) => typeof item === "string")
+          : [],
       },
       expiresAt:
         typeof body.exp === "number"
           ? body.exp
           : Math.floor(Date.now() / 1000) + 300,
     };
+  }
+
+  /**
+   * Live permission check for sensitive admin routes: resolves the user's
+   * current permission group on the auth server instead of trusting the
+   * access-token snapshot.
+   */
+  async checkPermission(accessToken, permission) {
+    const normalized = String(permission || "").trim();
+    if (!accessToken || !normalized) return false;
+    if (!this.env.INTERNAL_SECRET) {
+      throw new Error("INTERNAL_SECRET is not configured");
+    }
+    const response = await this.authFetch("/internal/check-permission", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "X-Internal-Secret": this.env.INTERNAL_SECRET,
+        "X-Expected-Client-Id": this.clientId,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ permission: normalized }),
+    });
+    if (response.status === 401 || response.status === 403) return false;
+    if (!response.ok) {
+      throw new Error(`SSO permission check returned HTTP ${response.status}`);
+    }
+    const body = await response.json();
+    return Boolean(body && body.active && body.allowed);
   }
 
   /**

@@ -117,7 +117,30 @@ function createAuthBinding(env, options = {}) {
           email: "me@ohtoai.top",
           name: "OhtoAi",
           scope: env.OAUTH_SCOPES,
+          permissions:
+            options.permissionAllowed === false
+              ? []
+              : [`${env.OAUTH_CLIENT_ID}:admin:access`],
           exp: Math.floor(Date.now() / 1000) + 900,
+        });
+      }
+
+      if (url.pathname === "/internal/check-permission") {
+        if (options.checkError) throw new Error("auth service down");
+        if (request.headers.get("x-internal-secret") !== env.INTERNAL_SECRET) {
+          return Response.json({ active: false, allowed: false }, { status: 403 });
+        }
+        if (request.headers.get("authorization") !== `Bearer ${accessToken}`) {
+          return Response.json({ active: false, allowed: false }, { status: 401 });
+        }
+        const body = await request.json().catch(() => ({}));
+        const required = `${env.OAUTH_CLIENT_ID}:admin:access`;
+        const allowed = options.permissionAllowed !== false && body.permission === required;
+        return Response.json({
+          active: true,
+          allowed,
+          sub: "sub-1",
+          permissions: allowed ? [required] : [],
         });
       }
 

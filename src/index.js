@@ -138,6 +138,34 @@ async function handleAdminPage(request, env, url) {
     return redirect(`/auth/login?return_to=${returnTo}`, 302);
   }
 
+  const requiredPermission = `${env.OAUTH_CLIENT_ID}:admin:access`;
+  let allowed = false;
+  try {
+    allowed = await ssoFor(env).checkPermission(auth.accessToken, requiredPermission);
+  } catch (error) {
+    console.error("SSO 权限校验失败:", errorMessage(error));
+    return htmlPage({
+      title: "认证服务暂时不可用",
+      heading: "认证服务暂时不可用",
+      message: "无法向 ohtoai SSO 校验管理权限，请稍后重试。",
+      status: 503,
+      links: [{ href: "/admin", label: "重试", primary: true }],
+    });
+  }
+  if (!allowed) {
+    const response = htmlPage({
+      title: "无权访问",
+      heading: "无权访问管理后台",
+      message: "当前账户没有管理后台权限，请联系管理员分配权限组。",
+      status: 403,
+      links: [
+        { href: "/auth/logout", label: "退出本地会话", primary: true },
+        { href: `${normalizeOrigin(env.AUTH_ORIGIN)}/account`, label: "管理 SSO 账户", external: true },
+      ],
+    });
+    return appendSetCookie(response, auth.setCookie);
+  }
+
   const response = await serveAsset(request, env, "/admin.html", {
     cacheControl: "no-store",
     contentType: "text/html; charset=utf-8",
@@ -284,6 +312,24 @@ async function handleAdminApi(request, env, url) {
         loginUrl: "/auth/login?return_to=%2Fadmin",
       },
       401,
+    );
+  }
+
+  const requiredPermission = `${env.OAUTH_CLIENT_ID}:admin:access`;
+  let allowed = false;
+  try {
+    allowed = await ssoFor(env).checkPermission(auth.accessToken, requiredPermission);
+  } catch (error) {
+    console.error("SSO 权限校验失败:", errorMessage(error));
+    return json(
+      { error: "认证服务暂时不可用，请稍后重试。", code: "SSO_UNAVAILABLE" },
+      503,
+    );
+  }
+  if (!allowed) {
+    return json(
+      { error: "当前账户没有管理后台权限。", code: "FORBIDDEN" },
+      403,
     );
   }
 
