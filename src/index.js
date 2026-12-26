@@ -156,7 +156,7 @@ async function handleAdminPage(request, env, url) {
     const response = htmlPage({
       title: "无权访问",
       heading: "无权访问管理后台",
-      message: "当前账户没有管理后台权限，请联系管理员分配权限组。",
+      message: `当前账户${auth.user.email ? `（${auth.user.email}）` : ""}已登录，但没有管理后台权限，请联系管理员分配权限组。`,
       status: 403,
       links: [
         { href: "/auth/logout", label: "退出本地会话", primary: true },
@@ -328,7 +328,10 @@ async function handleAdminApi(request, env, url) {
   }
   if (!allowed) {
     return json(
-      { error: "当前账户没有管理后台权限。", code: "FORBIDDEN" },
+      {
+        error: `当前账户${auth.user.email ? `（${auth.user.email}）` : ""}已登录，但没有管理后台权限，请联系管理员分配权限组。`,
+        code: "FORBIDDEN",
+      },
       403,
     );
   }
